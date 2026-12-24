@@ -71,14 +71,29 @@ final class StreamClient
     /**
      * @return PromiseInterface<StreamSessionDescriptor>
      */
-    public function openSession(string $applicationId, ?StreamProfile $requestedProfile = null): PromiseInterface
-    {
+    public function openSession(
+        string $applicationId,
+        ?StreamProfile $requestedProfile = null,
+        ?bool $preferSkipCrc = null,
+        ?int $maxFragmentPayload = null,
+        ?bool $drawMouse = null,
+    ): PromiseInterface {
         $header = [
             'op' => 'stream_open',
             'application_id' => $applicationId,
         ];
         if ($requestedProfile !== null) {
             $header['profile'] = $requestedProfile->toArray();
+        }
+        $useSkipCrc = $preferSkipCrc ?? ($this->transport instanceof UdpTransportClient);
+        if ($useSkipCrc) {
+            $header['rmms_skip_crc'] = true;
+        }
+        if ($maxFragmentPayload !== null) {
+            $header['max_fragment_payload'] = max(512, min(1400, $maxFragmentPayload));
+        }
+        if ($drawMouse !== null) {
+            $header['draw_mouse'] = $drawMouse;
         }
 
         return $this->transport->sendFrame(new Frame($header))->then(function (Frame $reply): StreamSessionDescriptor {

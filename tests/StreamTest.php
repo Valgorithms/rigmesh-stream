@@ -300,4 +300,37 @@ final class StreamTest extends TestCase
         }
         self::assertSame($expected, MediaPacketCodec::crc16Ccitt($sample));
     }
+
+    public function testAeadSkipCrcFlagBypassesInnerCrcWhileDefaultRemainsChecked(): void
+    {
+        $payload = random_bytes(3500);
+        $frame = new EncodedFrame(MediaTrack::Video, 9, 5555, true, 'h264', $payload, 1920, 1080);
+
+        $skipPackets = MediaPacketCodec::fragment($frame, 1400, skipCrc: true);
+        self::assertCount(3, $skipPackets);
+        $reassembler = new FrameReassembler();
+        $completed = null;
+        foreach ($skipPackets as $pkt) {
+            self::assertLessThanOrEqual(1430, strlen($pkt));
+            $flags = ord($pkt[6]);
+            self::assertSame(MediaPacketCodec::FLAG_AEAD_AUTHENTICATED, $flags & MediaPacketCodec::FLAG_AEAD_AUTHENTICATED);
+            self::assertSame("\x00\x00", substr($pkt, 28, 2));
+            $decoded = MediaPacketCodec::decode($pkt);
+            self::assertTrue($decoded['is_keyframe']);
+            $res = $reassembler->ingest($pkt, 'h264');
+            if ($res !== null) {
+                $completed = $res;
+            }
+        }
+        self::assertInstanceOf(EncodedFrame::class, $completed);
+        self::assertSame($payload, $completed->payload);
+
+        $checkedPackets = MediaPacketCodec::fragment($frame, 1170, skipCrc: false);
+        self::assertSame(0, ord($checkedPackets[0][6]) & MediaPacketCodec::FLAG_AEAD_AUTHENTICATED);
+        $bad = $checkedPackets[0];
+        $bad[strlen($bad) - 1] = chr(ord($bad[strlen($bad) - 1]) ^ 0x01);
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('CRC-16');
+        MediaPacketCodec::decode($bad);
+    }
 }
