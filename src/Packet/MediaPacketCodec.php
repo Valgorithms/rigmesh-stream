@@ -22,12 +22,16 @@ final class MediaPacketCodec
 
     private const int FLAG_KEYFRAME = 0x01;
     private const int FLAG_END_OF_FRAME = 0x02;
+    public const int FLAG_AEAD_AUTHENTICATED = 0x04;
 
     /**
      * @return list<string>
      */
-    public static function fragment(EncodedFrame $frame, int $maxFragmentPayloadBytes = self::DEFAULT_MAX_FRAGMENT_PAYLOAD): array
-    {
+    public static function fragment(
+        EncodedFrame $frame,
+        int $maxFragmentPayloadBytes = self::DEFAULT_MAX_FRAGMENT_PAYLOAD,
+        bool $skipCrc = false,
+    ): array {
         if ($maxFragmentPayloadBytes < 16) {
             throw new InvalidArgumentException('Fragment payload size must be at least 16 bytes.');
         }
@@ -39,17 +43,16 @@ final class MediaPacketCodec
         }
 
         $trackByte = $frame->track === MediaTrack::Video ? 1 : 2;
+        $baseFlags = ($frame->isKeyframe ? self::FLAG_KEYFRAME : 0)
+            | ($skipCrc ? self::FLAG_AEAD_AUTHENTICATED : 0);
         $packets = [];
         for ($i = 0; $i < $fragCount; $i++) {
             $chunk = $totalLen === 0 ? '' : substr($frame->payload, $i * $maxFragmentPayloadBytes, $maxFragmentPayloadBytes);
-            $flags = 0;
-            if ($frame->isKeyframe) {
-                $flags |= self::FLAG_KEYFRAME;
-            }
+            $flags = $baseFlags;
             if ($i === $fragCount - 1) {
                 $flags |= self::FLAG_END_OF_FRAME;
             }
-            $crc = self::crc16Ccitt($chunk);
+            $crc = $skipCrc ? 0 : self::crc16Ccitt($chunk);
             $header = self::MAGIC . pack(
                 'CCCCNnnJNn',
                 self::VERSION,
@@ -108,9 +111,12 @@ final class MediaPacketCodec
         if (strlen($payload) !== $u['payload_len']) {
             throw new RuntimeException('RMMS payload length mismatch.');
         }
-        $computedCrc = self::crc16Ccitt($payload);
-        if ($computedCrc !== $u['crc16']) {
-            throw new RuntimeException('RMMS CRC-16 integrity check failed.');
+        $skipCrc = ($u['flags'] & self::FLAG_AEAD_AUTHENTICATED) !== 0;
+        if (!$skipCrc) {
+            $computedCrc = self::crc16Ccitt($payload);
+            if ($computedCrc !== $u['crc16']) {
+                throw new RuntimeException('RMMS CRC-16 integrity check failed.');
+            }
         }
 
         return [
