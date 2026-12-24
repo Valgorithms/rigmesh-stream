@@ -1,0 +1,135 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Valgorithms\Rigmesh\Stream\Packet;
+
+use Valgorithms\Rigmesh\Stream\Model\EncodedFrame;
+use Valgorithms\Rigmesh\Stream\Model\MediaTrack;
+
+/**
+ * Bounded out-of-order MTU fragment reassembler with dropped-frame and IDR recovery signaling.
+ */
+final class FrameReassembler
+{
+    /** @var array<string, array{track: MediaTrack, frame_id: int, pts_us: int, is_keyframe: bool, frag_count: int, frags: array<int, string>}> */
+    private array $buffers = [];
+
+    private int $droppedVideoFrames = 0;
+    private int $lastCompletedVideoFrameId = 0;
+    private bool $needsIdrRecovery = false;
+
+    public function __construct(private readonly int $maxBufferedFrames = 8)
+    {
+    }
+
+    public function ingest(string $packet, string $videoCodec = 'h265', string $audioCodec = 'opus'): ?EncodedFrame
+    {
+        $part = MediaPacketCodec::decode($packet);
+        $key = $part['track']->value . ':' . $part['frame_id'];
+
+        if (!isset($this->buffers[$key])) {
+            if ($part['track'] === MediaTrack::Video && $this->lastCompletedVideoFrameId > 0 && $part['frame_id'] < $this->lastCompletedVideoFrameId) {
+                return null;
+            }
+            $this->buffers[$key] = [
+                'track' => $part['track'],
+                'frame_id' => $part['frame_id'],
+                'pts_us' => $part['pts_us'],
+                'is_keyframe' => $part['is_keyframe'],
+                'frag_count' => $part['frag_count'],
+                'frags' => [],
+            ];
+            $this->evictIfNeeded($part['track'], $part['frame_id']);
+        }
+
+        $this->buffers[$key]['frags'][$part['frag_index']] = $part['payload'];
+        if (count($this->buffers[$key]['frags']) < $this->buffers[$key]['frag_count']) {
+            return null;
+        }
+
+        $entry = $this->buffers[$key];
+        unset($this->buffers[$key]);
+
+        $payload = '';
+        for ($i = 0; $i < $entry['frag_count']; $i++) {
+            $payload .= $entry['frags'][$i] ?? '';
+        }
+
+        if ($entry['track'] === MediaTrack::Video) {
+            if ($this->lastCompletedVideoFrameId > 0 && $entry['frame_id'] > $this->lastCompletedVideoFrameId + 1) {
+                // Any skipped older incomplete video frames indicate loss; signal IDR recovery.
+                $this->evictOlderVideoBuffers($entry['frame_id']);
+                $this->droppedVideoFrames += ($entry['frame_id'] - $this->lastCompletedVideoFrameId - 1);
+                $this->needsIdrRecovery = true;
+            }
+            if ($entry['frame_id'] > $this->lastCompletedVideoFrameId) {
+                $this->lastCompletedVideoFrameId = $entry['frame_id'];
+            }
+            if ($entry['is_keyframe']) {
+                $this->needsIdrRecovery = false;
+            }
+        }
+
+        return new EncodedFrame(
+            track: $entry['track'],
+            frameId: $entry['frame_id'],
+            ptsUs: $entry['pts_us'],
+            isKeyframe: $entry['is_keyframe'],
+            codec: $entry['track'] === MediaTrack::Video ? $videoCodec : $audioCodec,
+            payload: $payload,
+        );
+    }
+
+    public function droppedVideoFrames(): int
+    {
+        return $this->droppedVideoFrames;
+    }
+
+    public function needsIdrRecovery(): bool
+    {
+        return $this->needsIdrRecovery;
+    }
+
+    public function consumeIdrRecoveryFlag(): bool
+    {
+        $val = $this->needsIdrRecovery;
+        $this->needsIdrRecovery = false;
+
+        return $val;
+    }
+
+    private function evictIfNeeded(MediaTrack $newTrack, int $newFrameId): void
+    {
+        while (count($this->buffers) > $this->maxBufferedFrames) {
+            $oldestKey = array_key_first($this->buffers);
+            if ($oldestKey === null) {
+                break;
+            }
+            $old = $this->buffers[$oldestKey];
+            unset($this->buffers[$oldestKey]);
+            if ($old['track'] === MediaTrack::Video) {
+                $this->droppedVideoFrames++;
+                $this->needsIdrRecovery = true;
+            }
+        }
+        if ($newTrack === MediaTrack::Video) {
+            foreach ($this->buffers as $bufKey => $buf) {
+                if ($buf['track'] === MediaTrack::Video && $buf['frame_id'] + 2 <= $newFrameId) {
+                    unset($this->buffers[$bufKey]);
+                    $this->droppedVideoFrames++;
+                    $this->needsIdrRecovery = true;
+                }
+            }
+        }
+    }
+
+    private function evictOlderVideoBuffers(int $currentFrameId): void
+    {
+        foreach ($this->buffers as $bufKey => $buf) {
+            if ($buf['track'] === MediaTrack::Video && $buf['frame_id'] < $currentFrameId) {
+                unset($this->buffers[$bufKey]);
+            }
+        }
+    }
+}

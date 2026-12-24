@@ -1,0 +1,284 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Valgorithms\Rigmesh\Stream\Tests;
+
+use PHPUnit\Framework\TestCase;
+use React\EventLoop\StreamSelectLoop;
+use RuntimeException;
+use Valgorithms\Rigmesh\Protocol\Enum\CapabilityScope;
+use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
+use Valgorithms\Rigmesh\Protocol\Enum\PeerTrustTier;
+use Valgorithms\Rigmesh\Security\DeviceIdentity;
+use Valgorithms\Rigmesh\Security\SharePolicy;
+use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Stream\AdaptiveBitrateController;
+use Valgorithms\Rigmesh\Stream\Capture\FfmpegCaptureEncoder;
+use Valgorithms\Rigmesh\Stream\Capture\NativeCaptureProbe;
+use Valgorithms\Rigmesh\Stream\Capture\SyntheticCaptureEncoder;
+use Valgorithms\Rigmesh\Stream\Model\EncodedFrame;
+use Valgorithms\Rigmesh\Stream\Model\MediaTrack;
+use Valgorithms\Rigmesh\Stream\Model\ReceiverFeedback;
+use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
+use Valgorithms\Rigmesh\Stream\Model\StreamSessionDescriptor;
+use Valgorithms\Rigmesh\Stream\Packet\FrameReassembler;
+use Valgorithms\Rigmesh\Stream\Packet\MediaPacketCodec;
+use Valgorithms\Rigmesh\Stream\StreamClient;
+use Valgorithms\Rigmesh\Stream\StreamServer;
+use Valgorithms\Rigmesh\Transport\TcpTransportClient;
+use Valgorithms\Rigmesh\Transport\Wan\BlindRelayServer;
+use Valgorithms\Rigmesh\Transport\Wan\RelayedTransportClient;
+use Valgorithms\Rigmesh\Transport\Wan\UdpTransportClient;
+
+final class StreamTest extends TestCase
+{
+    public function testProfilesSafeSummaryFragmentationOutOfOrderReassemblyAndTamperCheck(): void
+    {
+        $presets = StreamProfile::presets();
+        self::assertArrayHasKey('1080p60_high', $presets);
+        self::assertArrayHasKey('720p60_wan', $presets);
+        self::assertArrayHasKey('480p30_constrained', $presets);
+        self::assertSame($presets['720p60_wan']->toArray(), StreamProfile::fromArray($presets['720p60_wan']->toArray())->toArray());
+
+        $payload = str_repeat('SECRET_VIDEO_BYTE_', 200);
+        $idr = new EncodedFrame(MediaTrack::Video, 1, 1000, true, 'h265', $payload, 1280, 720);
+        $safe = $idr->toSafeSummaryArray();
+        self::assertSame(strlen($payload), $safe['payload_bytes']);
+        self::assertStringNotContainsString('SECRET_VIDEO_BYTE_', (string) json_encode($safe));
+
+        $packets = MediaPacketCodec::fragment($idr, 1170);
+        self::assertGreaterThanOrEqual(4, count($packets));
+        foreach ($packets as $pkt) {
+            self::assertLessThanOrEqual(1200, strlen($pkt));
+        }
+
+        // Reassemble strictly in reverse order
+        $reassembler = new FrameReassembler();
+        $completed = null;
+        foreach (array_reverse($packets) as $pkt) {
+            $res = $reassembler->ingest($pkt, 'h265', 'opus');
+            if ($res !== null) {
+                $completed = $res;
+            }
+        }
+        self::assertInstanceOf(EncodedFrame::class, $completed);
+        self::assertTrue($completed->isKeyframe);
+        self::assertSame($payload, $completed->payload);
+
+        // Simulate dropped frame 2 -> completing frame 3 signals IDR recovery
+        $p2 = MediaPacketCodec::fragment(new EncodedFrame(MediaTrack::Video, 2, 2000, false, 'h265', 'frame2-body-0123456789'), 16);
+        $p3 = MediaPacketCodec::fragment(new EncodedFrame(MediaTrack::Video, 3, 3000, false, 'h265', 'frame3-ok'), 1170);
+        self::assertNull($reassembler->ingest($p2[0]));
+        $f3 = $reassembler->ingest($p3[0]);
+        self::assertInstanceOf(EncodedFrame::class, $f3);
+        self::assertTrue($reassembler->needsIdrRecovery());
+        self::assertGreaterThanOrEqual(1, $reassembler->droppedVideoFrames());
+
+        // CRC-16 tamper rejected
+        $tampered = $packets[0];
+        $tampered[strlen($tampered) - 1] = chr(ord($tampered[strlen($tampered) - 1]) ^ 0xFF);
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('CRC-16');
+        MediaPacketCodec::decode($tampered);
+    }
+
+    public function testAdaptiveBitrateControllerStepsDownRecoversAndRespectsCeiling(): void
+    {
+        $abr = new AdaptiveBitrateController();
+        $profile = StreamProfile::presets()['1080p60_balanced']; // 15_000 kbps
+
+        // Severe loss clamps 15_000 -> hardCap 12_000, then drops 35% -> 7_800 kbps -> steps down to 720p60 + requests IDR
+        $r1 = $abr->evaluate($profile, new ReceiverFeedback('s1', 10, 140.0, 20.0, 6.0, 7.0), hardCapKbps: 12_000);
+        self::assertSame(7_800, $r1['profile']->bitrateKbps);
+        self::assertSame(1280, $r1['profile']->width);
+        self::assertSame(60, $r1['profile']->fps);
+        self::assertTrue($r1['request_idr']);
+
+        // Second severe drop -> 5_070 kbps -> steps to 720p30
+        $r2 = $abr->evaluate($r1['profile'], new ReceiverFeedback('s1', 20, 150.0, 22.0, 7.0, 5.0), hardCapKbps: 12_000);
+        self::assertSame(5_070, $r2['profile']->bitrateKbps);
+        self::assertSame(30, $r2['profile']->fps);
+        self::assertTrue($r2['request_idr']);
+
+        // Two healthy samples trigger +10% recovery clamped to hardCapKbps
+        $h1 = $abr->evaluate($profile, new ReceiverFeedback('s1', 40, 18.0, 2.0, 0.1, 20.0), hardCapKbps: 15_500);
+        self::assertSame('healthy_probe', $h1['action']);
+        $h2 = $abr->evaluate($h1['profile'], new ReceiverFeedback('s1', 41, 18.0, 2.0, 0.1, 20.0), hardCapKbps: 15_500);
+        self::assertSame(15_500, $h2['profile']->bitrateKbps);
+    }
+
+    public function testNativeCaptureProbeAndCrossOsFfmpegCommandBuilder(): void
+    {
+        $winProbe = NativeCaptureProbe::parseFfmpegEncoders(" V..... hevc_nvenc\n V..... h264_amf\n V..... h264_qsv\n A..... libopus\n", OsEnvironment::Windows);
+        self::assertTrue($winProbe['ffmpeg_available']);
+        self::assertContains('hevc_nvenc', $winProbe['video_encoders']);
+        self::assertContains('libopus', $winProbe['audio_encoders']);
+        self::assertSame('untested', $winProbe['runtime_provenance']);
+        self::assertSame(['ddagrab', 'gdigrab'], $winProbe['capture_sources']);
+
+        $linProbe = NativeCaptureProbe::parseFfmpegEncoders(" V..... hevc_vaapi\n V..... libx264\n", OsEnvironment::LinuxNative);
+        self::assertContains('hevc_vaapi', $linProbe['video_encoders']);
+        self::assertSame(['pipewire', 'x11grab'], $linProbe['capture_sources']);
+
+        $winCmd = FfmpegCaptureEncoder::buildCommand(StreamProfile::presets()['720p60_wan'], OsEnvironment::Windows, 'hevc_nvenc', 'ddagrab');
+        self::assertContains('hevc_nvenc', $winCmd);
+        self::assertContains('ull', $winCmd);
+        $linCmd = FfmpegCaptureEncoder::buildCommand(StreamProfile::presets()['720p60_wan'], OsEnvironment::LinuxNative, 'hevc_vaapi', 'x11grab');
+        self::assertContains('x11grab', $linCmd);
+        self::assertContains('CBR', $linCmd);
+    }
+
+    public function testStreamServerClientLanWanUdpFragmentsRelayZeroPlaintextAndRevocation(): void
+    {
+        $loop = new StreamSelectLoop();
+        $hostId = DeviceIdentity::generate();
+        $guestId = DeviceIdentity::generate();
+
+        $hostTrust = new TrustStore();
+        $hostTrust->trust(
+            $guestId->publicKey,
+            'guest',
+            [CapabilityScope::StreamView],
+            PeerTrustTier::TimeBoxedGuest,
+            allowedApplications: ['demo-game'],
+        );
+        $guestTrust = new TrustStore();
+        $guestTrust->trust($hostId->publicKey, 'host', [CapabilityScope::StreamView]);
+
+        $encoder = new SyntheticCaptureEncoder();
+
+        // Default-closed checks
+        $closed = new StreamServer($encoder, SharePolicy::localOnly(), $hostTrust);
+        try {
+            $closed->listenTcp($hostId, '127.0.0.1:0', $loop);
+            self::fail('Expected default-closed TCP rejection.');
+        } catch (RuntimeException) {
+            self::assertTrue(true);
+        }
+
+        $policy = new SharePolicy(
+            networkEnabled: true,
+            enabledScopes: [CapabilityScope::StreamView],
+            wanEnabled: true,
+            allowGuestSharing: true,
+            maxConcurrentGuests: 1,
+            maxWanBitrateKbps: 12_000,
+            allowedGuestApplications: ['demo-game'],
+        );
+
+        $server = new StreamServer($encoder, $policy, $hostTrust, OsEnvironment::LinuxNative);
+        $tcpAddr = $server->listenTcp($hostId, '127.0.0.1:0', $loop);
+        $udpAddr = $server->listenUdp($hostId, '127.0.0.1:0', $loop);
+
+        $observedOpaque = [];
+        $relay = new BlindRelayServer(null, $loop, null, static function (string $f, string $t, string $opaque) use (&$observedOpaque): void {
+            $observedOpaque[] = $opaque;
+        });
+        $relayUri = $relay->listen('127.0.0.1:0');
+
+        $tcpClient = new StreamClient(new TcpTransportClient($tcpAddr, $guestId, $guestTrust, 3.0, $loop));
+        $udpTransport = new UdpTransportClient($udpAddr, $guestId, $guestTrust, 3.0, $loop);
+        $udpClient = new StreamClient($udpTransport);
+        $relayClient = new StreamClient(new RelayedTransportClient($relayUri, $hostId->peerId, $guestId, $guestTrust, 3.0, $loop));
+
+        $tcpSession = null;
+        $tcpVideo = null;
+        $tcpAudio = null;
+        $abrRes = null;
+        $deniedErr = null;
+        $udpFrames = [];
+        $pushedFrags = 0;
+        $pushedAfterRevoke = -1;
+        $relayFrame = null;
+
+        $udpClient->onFrame(static function (EncodedFrame $f) use (&$udpFrames): void {
+            $udpFrames[] = $f;
+        });
+
+        $server->connectRelay($relayUri, $hostId, [], $loop)->then(static function () use (
+            $tcpClient,
+            $udpClient,
+            $relayClient,
+            $server,
+            $hostTrust,
+            $guestId,
+            $loop,
+            &$tcpSession,
+            &$tcpVideo,
+            &$tcpAudio,
+            &$abrRes,
+            &$deniedErr,
+            &$pushedFrags,
+            &$pushedAfterRevoke,
+            &$relayFrame
+        ): void {
+            // LAN TCP: open clamped session, pull IDR + Opus, ABR feedback, and deny disallowed app
+            $tcpClient->openSession('demo-game', StreamProfile::presets()['1080p60_high'])->then(static function (StreamSessionDescriptor $s) use ($tcpClient, &$tcpSession, &$tcpVideo, &$tcpAudio, &$abrRes): void {
+                $tcpSession = $s;
+                $tcpClient->pullFrame($s->sessionId, MediaTrack::Video)->then(static function (EncodedFrame $f) use (&$tcpVideo): void {
+                    $tcpVideo = $f;
+                });
+                $tcpClient->pullFrame($s->sessionId, MediaTrack::Audio)->then(static function (EncodedFrame $f) use (&$tcpAudio): void {
+                    $tcpAudio = $f;
+                });
+                $tcpClient->sendFeedback(new ReceiverFeedback($s->sessionId, 1, 140.0, 20.0, 6.0, 5.0))->then(static function (array $r) use (&$abrRes): void {
+                    $abrRes = $r;
+                });
+            });
+
+            $tcpClient->openSession('forbidden-app')->then(null, static function (\Throwable $e) use (&$deniedErr): void {
+                $deniedErr = $e->getMessage();
+            });
+
+            // WAN blind relay pull
+            $relayClient->openSession('demo-game')->then(static function (StreamSessionDescriptor $rs) use ($relayClient, &$relayFrame): void {
+                $relayClient->pullFrame($rs->sessionId, MediaTrack::Video)->then(static function (EncodedFrame $rf) use (&$relayFrame): void {
+                    $relayFrame = $rf;
+                });
+            });
+
+            // WAN direct UDP: open session, push multi-fragment IDR keyframe, then revoke and ensure 0 pushed
+            $udpClient->openSession('demo-game')->then(static function (StreamSessionDescriptor $us) use ($server, $hostTrust, $guestId, $loop, &$pushedFrags, &$pushedAfterRevoke): void {
+                $pushedFrags = $server->pushNextVideoFrameToUdp($us->sessionId);
+                $loop->addTimer(0.15, static function () use ($server, $hostTrust, $guestId, $us, &$pushedAfterRevoke): void {
+                    $hostTrust->revoke($guestId->peerId);
+                    $pushedAfterRevoke = $server->pushNextVideoFrameToUdp($us->sessionId);
+                });
+            });
+        });
+
+        $loop->addTimer(0.65, static function () use ($udpTransport, $server, $relay, $loop): void {
+            $udpTransport->close();
+            $server->close();
+            $relay->close();
+            $loop->stop();
+        });
+        $loop->run();
+
+        self::assertInstanceOf(StreamSessionDescriptor::class, $tcpSession);
+        self::assertSame(12_000, $tcpSession->profile->bitrateKbps);
+        self::assertInstanceOf(EncodedFrame::class, $tcpVideo);
+        self::assertTrue($tcpVideo->isKeyframe);
+        self::assertInstanceOf(EncodedFrame::class, $tcpAudio);
+        self::assertSame('opus', $tcpAudio->codec);
+        self::assertIsArray($abrRes);
+        self::assertSame(7_800, $abrRes['session']['profile']['bitrate_kbps']);
+        self::assertIsString($deniedErr);
+        self::assertStringContainsString('not allowlisted', $deniedErr);
+
+        self::assertGreaterThanOrEqual(3, $pushedFrags);
+        self::assertCount(1, $udpFrames);
+        self::assertTrue($udpFrames[0]->isKeyframe);
+        self::assertSame(3200, strlen($udpFrames[0]->payload));
+        self::assertSame(0, $pushedAfterRevoke);
+
+        self::assertInstanceOf(EncodedFrame::class, $relayFrame);
+        self::assertStringStartsWith('IDR:', $relayFrame->payload);
+        self::assertNotEmpty($observedOpaque);
+        foreach ($observedOpaque as $blob) {
+            self::assertStringNotContainsString('IDR:', $blob);
+            self::assertStringNotContainsString('KKKKKKKK', $blob);
+        }
+    }
+}

@@ -1,0 +1,38 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php'] as $autoload) {
+    if (is_file($autoload)) {
+        require $autoload;
+        break;
+    }
+}
+
+use Valgorithms\Rigmesh\Protocol\Enum\OsEnvironment;
+use Valgorithms\Rigmesh\Security\SharePolicy;
+use Valgorithms\Rigmesh\Security\TrustStore;
+use Valgorithms\Rigmesh\Stream\Capture\NativeCaptureProbe;
+use Valgorithms\Rigmesh\Stream\Capture\SyntheticCaptureEncoder;
+use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
+use Valgorithms\Rigmesh\Stream\StreamServer;
+
+$osEnv = PHP_OS_FAMILY === 'Windows' ? OsEnvironment::Windows : OsEnvironment::LinuxNative;
+$server = new StreamServer(new SyntheticCaptureEncoder(), SharePolicy::localOnly(), new TrustStore(), $osEnv);
+
+$cmd = $argv[1] ?? 'status';
+$payload = match ($cmd) {
+    'presets' => [
+        'presets' => array_map(static fn (StreamProfile $p): array => $p->toArray(), StreamProfile::presets()),
+    ],
+    'probe' => NativeCaptureProbe::probeHost($osEnv),
+    default => [
+        'schema' => 'rigmesh.stream.status.v1',
+        'status' => $server->status(),
+        'presets' => array_keys(StreamProfile::presets()),
+        'capture_probe' => NativeCaptureProbe::probeHost($osEnv),
+    ],
+};
+
+echo json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . PHP_EOL;
