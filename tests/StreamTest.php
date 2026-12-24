@@ -333,4 +333,85 @@ final class StreamTest extends TestCase
         $this->expectExceptionMessage('CRC-16');
         MediaPacketCodec::decode($bad);
     }
+
+    public function testReassemblerOutOfOrderIntKeyAndImplodeAndFilterProbe(): void
+    {
+        $payload = random_bytes(6000);
+        $frame = new EncodedFrame(MediaTrack::Video, 7, 123456, true, 'h264', $payload, 1920, 1080);
+        $packets = MediaPacketCodec::fragment($frame, 1170, skipCrc: true);
+        self::assertGreaterThan(3, count($packets));
+
+        // Feed fragments in reverse order to validate ksort + implode assembly
+        $reasm = new FrameReassembler();
+        $out = null;
+        foreach (array_reverse($packets) as $pkt) {
+            $res = $reasm->ingest($pkt, 'h264');
+            if ($res !== null) {
+                $out = $res;
+            }
+        }
+        self::assertInstanceOf(EncodedFrame::class, $out);
+        self::assertSame($payload, $out->payload);
+        self::assertSame(7, $out->frameId);
+
+        // Single-fragment fast path
+        $single = MediaPacketCodec::fragment(new EncodedFrame(MediaTrack::Audio, 3, 2000, false, 'opus', 'abc123'), 1170, skipCrc: true);
+        self::assertCount(1, $single);
+        $audioOut = $reasm->ingest($single[0], 'h264', 'opus');
+        self::assertInstanceOf(EncodedFrame::class, $audioOut);
+        self::assertSame('abc123', $audioOut->payload);
+
+        $sample = " ... ddagrab   ->V  DXGI\n ... hwmap   V->V\n ... scale_cuda  V->V\n ... libx264\n";
+        self::assertSame(['ddagrab', 'hwmap', 'scale_cuda'], NativeCaptureProbe::parseFfmpegFilters($sample));
+    }
+
+    public function testStreamClientOnIdrNeededFiresOnFrameGap(): void
+    {
+        $loop = new StreamSelectLoop();
+        $serverId = DeviceIdentity::generate();
+        $clientId = DeviceIdentity::generate();
+        $serverTrust = new TrustStore();
+        $serverTrust->trust($clientId->publicKey, 'client', [CapabilityScope::StreamView]);
+        $clientTrust = new TrustStore();
+        $clientTrust->trust($serverId->publicKey, 'server', [CapabilityScope::StreamView]);
+
+        $sentTokens = null;
+        $udpServer = new \Valgorithms\Rigmesh\Transport\Wan\UdpTransportServer(
+            identity: $serverId,
+            trustStore: $serverTrust,
+            handler: static function (\Valgorithms\Rigmesh\Protocol\Framing\Frame $f) use (&$udpServer, &$sentTokens): \Valgorithms\Rigmesh\Protocol\Framing\Frame {
+                if (($f->header['op'] ?? '') === 'trigger_gap' && $udpServer !== null) {
+                    $tok = $udpServer->currentRequestSessionToken();
+                    $sentTokens = $tok;
+                    if ($tok !== null) {
+                        $f1 = MediaPacketCodec::fragment(new EncodedFrame(MediaTrack::Video, 1, 1000, true, 'h264', 'frame1'), 1170, skipCrc: true)[0];
+                        // Deliberately skip frame 2 to simulate loss
+                        $f3 = MediaPacketCodec::fragment(new EncodedFrame(MediaTrack::Video, 3, 3000, false, 'h264', 'frame3'), 1170, skipCrc: true)[0];
+                        $udpServer->sendDatagrams($tok, [$f1, $f3]);
+                    }
+                }
+
+                return new \Valgorithms\Rigmesh\Protocol\Framing\Frame(['ok' => true]);
+            },
+            loop: $loop,
+        );
+        $addr = $udpServer->listen('127.0.0.1:0');
+        $udpClient = new UdpTransportClient($addr, $clientId, $clientTrust, 2.0, $loop);
+        $streamClient = new StreamClient($udpClient);
+
+        $idrCount = 0;
+        $streamClient->onIdrNeeded(static function () use (&$idrCount, $streamClient, $loop): void {
+            $idrCount++;
+            $streamClient->reassembler()->consumeIdrRecoveryFlag();
+            $loop->addTimer(0.05, static fn () => $loop->stop());
+        });
+
+        $loop->addTimer(2.0, static fn () => $loop->stop());
+        $udpClient->sendFrame(new \Valgorithms\Rigmesh\Protocol\Framing\Frame(['op' => 'trigger_gap']));
+        $loop->run();
+        $udpClient->close();
+        $udpServer->close();
+
+        self::assertSame(1, $idrCount);
+    }
 }

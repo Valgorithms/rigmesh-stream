@@ -27,6 +27,9 @@ final class StreamClient
     /** @var (callable(EncodedFrame): void)|null */
     private $frameListener = null;
 
+    /** @var (callable(): void)|null */
+    private $idrNeededListener = null;
+
     private string $videoCodec = 'h265';
     private string $audioCodec = 'opus';
 
@@ -43,6 +46,9 @@ final class StreamClient
                 } catch (Throwable) {
                     return;
                 }
+                if ($this->idrNeededListener !== null && $this->reassembler->needsIdrRecovery()) {
+                    ($this->idrNeededListener)();
+                }
                 if ($frame !== null && $this->frameListener !== null) {
                     ($this->frameListener)($frame);
                 }
@@ -56,6 +62,14 @@ final class StreamClient
     public function onFrame(callable $listener): void
     {
         $this->frameListener = $listener;
+    }
+
+    /**
+     * @param callable(): void $listener
+     */
+    public function onIdrNeeded(callable $listener): void
+    {
+        $this->idrNeededListener = $listener;
     }
 
     public function reassembler(): FrameReassembler
