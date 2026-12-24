@@ -281,4 +281,23 @@ final class StreamTest extends TestCase
             self::assertStringNotContainsString('KKKKKKKK', $blob);
         }
     }
+
+    public function testCrc16CcittLookupTableMatchesReferenceBitwiseImplementation(): void
+    {
+        self::assertSame(0xFFFF, MediaPacketCodec::crc16Ccitt(''));
+        self::assertSame(0x29B1, MediaPacketCodec::crc16Ccitt('123456789'));
+
+        $sample = random_bytes(4096);
+        $expected = 0xFFFF;
+        $len = strlen($sample);
+        for ($i = 0; $i < $len; $i++) {
+            $expected ^= ord($sample[$i]) << 8;
+            for ($b = 0; $b < 8; $b++) {
+                $expected = (($expected & 0x8000) !== 0)
+                    ? ((($expected << 1) ^ 0x1021) & 0xFFFF)
+                    : (($expected << 1) & 0xFFFF);
+            }
+        }
+        self::assertSame($expected, MediaPacketCodec::crc16Ccitt($sample));
+    }
 }
