@@ -70,9 +70,30 @@ jobs:
           '
       - run: composer install --no-interaction --prefer-dist
       - run: composer test
+      - run: sudo apt-get update && sudo apt-get install -y cmake build-essential
+      - run: cmake -S native/stream_host -B native/stream_host/build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build native/stream_host/build
+      - run: ctest --test-dir native/stream_host/build --output-on-failure -V
+
+  build-windows-stream-host:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and self-test rigmesh_stream_host.exe
+        shell: pwsh
+        run: |
+          cmake -S native/stream_host -B native/stream_host/build
+          cmake --build native/stream_host/build --config Release
+          ctest --test-dir native/stream_host/build -C Release --output-on-failure -V
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rigmesh-stream-host-windows-x86_64
+          path: native/stream_host/build/Release/rigmesh_stream_host.exe
+          if-no-files-found: error
 
   release:
-    needs: verify
+    needs: [verify, build-windows-stream-host]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -86,6 +107,11 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: rigmesh-stream-host-windows-x86_64
+          path: win-stream
 
       - name: Calculate next SemVer release
         id: semver
@@ -168,10 +194,20 @@ jobs:
             exit 0
           fi
 
+          sudo apt-get update && sudo apt-get install -y cmake build-essential
+          cmake -S native/stream_host -B native/stream_host/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build native/stream_host/build
+          ctest --test-dir native/stream_host/build --output-on-failure -V
+
           rm -rf release-dist
           mkdir -p release-dist
           ARCHIVE="${REPO_NAME}-${NEXT_TAG}.tar.gz"
+          LINUX_BIN="rigmesh-stream-host-${NEXT_TAG}-linux-x86_64"
+          WIN_BIN="rigmesh-stream-host-${NEXT_TAG}-windows-x86_64.exe"
           git archive --format=tar.gz --prefix="${REPO_NAME}-${NEXT_TAG}/" -o "release-dist/${ARCHIVE}" HEAD
+          cp native/stream_host/build/rigmesh_stream_host "release-dist/${LINUX_BIN}"
+          chmod +x "release-dist/${LINUX_BIN}"
+          cp win-stream/rigmesh_stream_host.exe "release-dist/${WIN_BIN}"
 
           python3 - <<'PY'
           import datetime
@@ -209,10 +245,11 @@ jobs:
 
           (
             cd release-dist
-            sha256sum "${REPO_NAME}-${NEXT_TAG}.tar.gz" release-manifest.json > SHA256SUMS.txt
+            sha256sum "${REPO_NAME}-${NEXT_TAG}.tar.gz" "rigmesh-stream-host-${NEXT_TAG}-linux-x86_64" "rigmesh-stream-host-${NEXT_TAG}-windows-x86_64.exe" release-manifest.json > SHA256SUMS.txt
           )
 
           gh release create "${NEXT_TAG}" release-dist/* \
             --title "${REPO_NAME} ${NEXT_TAG}" \
             --generate-notes \
             --target "${GITHUB_SHA}"
+

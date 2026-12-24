@@ -59,3 +59,23 @@ jobs:
           '
       - run: composer install --no-interaction --prefer-dist
       - run: composer test
+
+  stream-host-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update && sudo apt-get install -y cmake build-essential
+      - run: cmake -S native/stream_host -B native/stream_host/build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build native/stream_host/build
+      - run: ctest --test-dir native/stream_host/build --output-on-failure -V
+
+  stream-host-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: cmake -S native/stream_host -B native/stream_host/build
+      - run: cmake --build native/stream_host/build --config Release
+      - run: ctest --test-dir native/stream_host/build -C Release --output-on-failure -V
+
