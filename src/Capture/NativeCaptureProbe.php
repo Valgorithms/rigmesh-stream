@@ -89,4 +89,50 @@ final class NativeCaptureProbe
 
         return self::parseFfmpegEncoders($out . "\n" . $err, $osEnv, $code === 0);
     }
+
+    /**
+     * @return list<string>
+     */
+    public static function parseFfmpegFilters(string $filterOutput): array
+    {
+        $candidates = ['ddagrab', 'hwmap', 'scale_cuda', 'scale_d3d11', 'scale_qsv', 'scale_vaapi'];
+        $found = [];
+        foreach ($candidates as $filter) {
+            if (preg_match('/\b' . preg_quote($filter, '/') . '\b/', $filterOutput) === 1) {
+                $found[] = $filter;
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * @return list<string>
+     */
+    public static function probeFfmpegFilters(): array
+    {
+        $pipes = [];
+        $proc = @proc_open(
+            ['ffmpeg', '-hide_banner', '-filters'],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes,
+            null,
+            null,
+            ['bypass_shell' => true],
+        );
+        if (!is_resource($proc)) {
+            return [];
+        }
+        fclose($pipes[0]);
+        $out = (string) stream_get_contents($pipes[1]);
+        $err = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        $code = proc_close($proc);
+        if ($code !== 0) {
+            return [];
+        }
+
+        return self::parseFfmpegFilters($out . "\n" . $err);
+    }
 }

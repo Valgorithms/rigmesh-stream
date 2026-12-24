@@ -45,6 +45,8 @@ final class MediaPacketCodec
         $trackByte = $frame->track === MediaTrack::Video ? 1 : 2;
         $baseFlags = ($frame->isKeyframe ? self::FLAG_KEYFRAME : 0)
             | ($skipCrc ? self::FLAG_AEAD_AUTHENTICATED : 0);
+        $prefix = self::MAGIC . pack('CC', self::VERSION, $trackByte);
+        $frameId32 = $frame->frameId & 0xFFFFFFFF;
         $packets = [];
         for ($i = 0; $i < $fragCount; $i++) {
             $chunk = $totalLen === 0 ? '' : substr($frame->payload, $i * $maxFragmentPayloadBytes, $maxFragmentPayloadBytes);
@@ -53,20 +55,17 @@ final class MediaPacketCodec
                 $flags |= self::FLAG_END_OF_FRAME;
             }
             $crc = $skipCrc ? 0 : self::crc16Ccitt($chunk);
-            $header = self::MAGIC . pack(
-                'CCCCNnnJNn',
-                self::VERSION,
-                $trackByte,
+            $packets[] = $prefix . pack(
+                'CCNnnJNn',
                 $flags,
                 0,
-                $frame->frameId & 0xFFFFFFFF,
+                $frameId32,
                 $i,
                 $fragCount,
                 $frame->ptsUs,
                 strlen($chunk),
                 $crc,
-            );
-            $packets[] = $header . $chunk;
+            ) . $chunk;
         }
 
         return $packets;
@@ -89,14 +88,15 @@ final class MediaPacketCodec
         if (strlen($packet) < self::HEADER_BYTES) {
             throw new RuntimeException('RMMS packet shorter than 30-byte header.');
         }
-        if (substr($packet, 0, 4) !== self::MAGIC) {
+        if (!str_starts_with($packet, self::MAGIC)) {
             throw new RuntimeException('Invalid RMMS packet magic.');
         }
 
         /** @var array<string, int> $u */
         $u = unpack(
             'Cver/Ctrack/Cflags/Cres/Nframe_id/nfrag_idx/nfrag_cnt/Jpts_us/Npayload_len/ncrc16',
-            substr($packet, 4, self::HEADER_BYTES - 4),
+            $packet,
+            4,
         );
         if ($u['ver'] !== self::VERSION) {
             throw new RuntimeException("Unsupported RMMS version: {$u['ver']}");

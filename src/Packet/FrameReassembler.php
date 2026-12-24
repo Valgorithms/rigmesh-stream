@@ -12,7 +12,7 @@ use Valgorithms\Rigmesh\Stream\Model\MediaTrack;
  */
 final class FrameReassembler
 {
-    /** @var array<string, array{track: MediaTrack, frame_id: int, pts_us: int, is_keyframe: bool, frag_count: int, frags: array<int, string>}> */
+    /** @var array<int, array{track: MediaTrack, frame_id: int, pts_us: int, is_keyframe: bool, frag_count: int, frags: array<int, string>}> */
     private array $buffers = [];
 
     private int $droppedVideoFrames = 0;
@@ -26,7 +26,7 @@ final class FrameReassembler
     public function ingest(string $packet, string $videoCodec = 'h265', string $audioCodec = 'opus'): ?EncodedFrame
     {
         $part = MediaPacketCodec::decode($packet);
-        $key = $part['track']->value . ':' . $part['frame_id'];
+        $key = ($part['frame_id'] << 2) | ($part['track'] === MediaTrack::Video ? 1 : 2);
 
         if (!isset($this->buffers[$key])) {
             if ($part['track'] === MediaTrack::Video && $this->lastCompletedVideoFrameId > 0 && $part['frame_id'] < $this->lastCompletedVideoFrameId) {
@@ -51,9 +51,11 @@ final class FrameReassembler
         $entry = $this->buffers[$key];
         unset($this->buffers[$key]);
 
-        $payload = '';
-        for ($i = 0; $i < $entry['frag_count']; $i++) {
-            $payload .= $entry['frags'][$i] ?? '';
+        if ($entry['frag_count'] === 1) {
+            $payload = $entry['frags'][0] ?? '';
+        } else {
+            ksort($entry['frags']);
+            $payload = implode('', $entry['frags']);
         }
 
         if ($entry['track'] === MediaTrack::Video) {
