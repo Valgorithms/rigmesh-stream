@@ -18,8 +18,10 @@
 #include <windows.h>
 
 #include <d3d11.h>
+#include <d3d10.h>
 #include <dxgi1_2.h>
 #include <mfapi.h>
+#include <mfobjects.h>
 #include <mferror.h>
 #include <mfidl.h>
 #include <mftransform.h>
@@ -390,6 +392,7 @@ struct EncoderState {
     bool useD3dInput = false;
     bool outputProvidesSamples = false;
     DWORD outputSampleSize = 0;
+    int pendingInputRequests = 0;
     std::vector<uint8_t> cachedSps;
     std::vector<uint8_t> cachedPps;
 };
@@ -581,15 +584,21 @@ bool emitEncodedSample(EncoderState& enc, IMFSample* sample) {
         normalized.size());
 }
 
-bool drainSyncOutput(EncoderState& enc) {
-    for (;;) {
+enum class OutputResult {
+    Emitted,
+    NeedMoreInput,
+    Error,
+};
+
+OutputResult processOneOutput(EncoderState& enc) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
         MFT_OUTPUT_DATA_BUFFER odb{};
         odb.dwStreamID = enc.outputStreamId;
         ComPtr<IMFSample> ownSample;
         if (!enc.outputProvidesSamples) {
-            if (FAILED(MFCreateSample(ownSample.GetAddressOf()))) return false;
+            if (FAILED(MFCreateSample(ownSample.GetAddressOf()))) return OutputResult::Error;
             ComPtr<IMFMediaBuffer> outBuf;
-            if (FAILED(MFCreateMemoryBuffer(enc.outputSampleSize, outBuf.GetAddressOf()))) return false;
+            if (FAILED(MFCreateMemoryBuffer(enc.outputSampleSize, outBuf.GetAddressOf()))) return OutputResult::Error;
             ownSample->AddBuffer(outBuf.Get());
             odb.pSample = ownSample.Get();
         }
@@ -599,7 +608,7 @@ bool drainSyncOutput(EncoderState& enc) {
             odb.pEvents->Release();
         }
         if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-            return true;
+            return OutputResult::NeedMoreInput;
         }
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
             ComPtr<IMFMediaType> newType;
@@ -609,13 +618,26 @@ bool drainSyncOutput(EncoderState& enc) {
             continue;
         }
         if (FAILED(hr)) {
-            return true;
+            return OutputResult::NeedMoreInput;
         }
         bool ok = emitEncodedSample(enc, odb.pSample);
         if (enc.outputProvidesSamples && odb.pSample) {
             odb.pSample->Release();
         }
-        if (!ok) return false;
+        return ok ? OutputResult::Emitted : OutputResult::Error;
+    }
+    return OutputResult::NeedMoreInput;
+}
+
+bool drainSyncOutput(EncoderState& enc) {
+    for (;;) {
+        OutputResult res = processOneOutput(enc);
+        if (res == OutputResult::NeedMoreInput) {
+            return true;
+        }
+        if (res == OutputResult::Error) {
+            return false;
+        }
     }
 }
 
@@ -638,23 +660,74 @@ bool submitSampleToMft(EncoderState& enc, IMFSample* sample, bool forceIdr) {
         return drainSyncOutput(enc);
     }
 
-    // Async MFT event-driven loop: wait for METransformNeedInput, submit, drain METransformHaveOutput.
-    bool submitted = false;
-    for (int iter = 0; iter < 64 && !g_quit.load(); ++iter) {
+    auto drainNoWait = [&](bool& emittedAny) -> bool {
+        while (!g_quit.load()) {
+            ComPtr<IMFMediaEvent> ev;
+            HRESULT hr = enc.events->GetEvent(MF_EVENT_FLAG_NO_WAIT, ev.GetAddressOf());
+            if (FAILED(hr) || !ev) {
+                break;
+            }
+            MediaEventType met = MEUnknown;
+            ev->GetType(&met);
+            if (met == METransformNeedInput) {
+                enc.pendingInputRequests++;
+            } else if (met == METransformHaveOutput) {
+                OutputResult res = processOneOutput(enc);
+                if (res == OutputResult::Error) return false;
+                if (res == OutputResult::Emitted) emittedAny = true;
+            } else if (met == MEError) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Step A: drain any already-queued events without blocking.
+    bool emitted = false;
+    if (!drainNoWait(emitted)) return false;
+
+    // Step B: wait until at least one METransformNeedInput token is available.
+    while (enc.pendingInputRequests == 0 && !g_quit.load()) {
         ComPtr<IMFMediaEvent> ev;
         HRESULT hr = enc.events->GetEvent(0, ev.GetAddressOf());
         if (FAILED(hr) || !ev) break;
         MediaEventType met = MEUnknown;
         ev->GetType(&met);
-        if (met == METransformNeedInput && !submitted) {
-            if (SUCCEEDED(enc.mft->ProcessInput(enc.inputStreamId, sample, 0))) {
-                submitted = true;
-            }
+        if (met == METransformNeedInput) {
+            enc.pendingInputRequests++;
         } else if (met == METransformHaveOutput) {
-            if (!drainSyncOutput(enc)) return false;
-            if (submitted) return true;
+            OutputResult res = processOneOutput(enc);
+            if (res == OutputResult::Error) return false;
         } else if (met == MEError) {
             return false;
+        }
+    }
+
+    // Step C: consume one input token and submit sample.
+    if (enc.pendingInputRequests > 0 && !g_quit.load()) {
+        enc.pendingInputRequests--;
+        if (FAILED(enc.mft->ProcessInput(enc.inputStreamId, sample, 0))) {
+            return true;
+        }
+    }
+
+    // Step D: drain immediately ready outputs/tokens; if neither fired yet, wait for one event.
+    emitted = false;
+    if (!drainNoWait(emitted)) return false;
+    if (!emitted && enc.pendingInputRequests == 0 && !g_quit.load()) {
+        ComPtr<IMFMediaEvent> ev;
+        HRESULT hr = enc.events->GetEvent(0, ev.GetAddressOf());
+        if (SUCCEEDED(hr) && ev) {
+            MediaEventType met = MEUnknown;
+            ev->GetType(&met);
+            if (met == METransformNeedInput) {
+                enc.pendingInputRequests++;
+            } else if (met == METransformHaveOutput) {
+                OutputResult res = processOneOutput(enc);
+                if (res == OutputResult::Error) return false;
+            } else if (met == MEError) {
+                return false;
+            }
         }
     }
     return true;
@@ -956,7 +1029,8 @@ int main(int argc, char** argv) {
                 int outW = std::max(160, static_cast<int>(srcW * scale) & ~1);
                 int outH = std::max(120, static_cast<int>(srcH * scale) & ~1);
 
-                // Create VRAM NV12 target texture
+                // Create 3-surface VRAM NV12 ring buffer (prevents async encoder tearing/races)
+                constexpr int kNv12PoolSize = 3;
                 D3D11_TEXTURE2D_DESC nv12Desc{};
                 nv12Desc.Width = static_cast<UINT>(outW);
                 nv12Desc.Height = static_cast<UINT>(outH);
@@ -966,9 +1040,16 @@ int main(int argc, char** argv) {
                 nv12Desc.SampleDesc.Count = 1;
                 nv12Desc.Usage = D3D11_USAGE_DEFAULT;
                 nv12Desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-                ComPtr<ID3D11Texture2D> nv12Tex;
-                if (FAILED(device->CreateTexture2D(&nv12Desc, nullptr, nv12Tex.GetAddressOf()))) {
-                    std::cerr << "Failed to create NV12 texture\n";
+                ComPtr<ID3D11Texture2D> nv12Pool[kNv12PoolSize];
+                bool poolOk = true;
+                for (int i = 0; i < kNv12PoolSize; ++i) {
+                    if (FAILED(device->CreateTexture2D(&nv12Desc, nullptr, nv12Pool[i].GetAddressOf()))) {
+                        poolOk = false;
+                        break;
+                    }
+                }
+                if (!poolOk) {
+                    std::cerr << "Failed to create NV12 texture pool\n";
                     exitCode = 1;
                 } else {
                     ComPtr<ID3D11Texture2D> nv12Staging;
@@ -1001,7 +1082,7 @@ int main(int argc, char** argv) {
                     ComPtr<ID3D11VideoContext> videoCtx;
                     ComPtr<ID3D11VideoProcessorEnumerator> vpEnum;
                     ComPtr<ID3D11VideoProcessor> vp;
-                    ComPtr<ID3D11VideoProcessorOutputView> vpOutView;
+                    ComPtr<ID3D11VideoProcessorOutputView> vpOutViews[kNv12PoolSize];
 
                     D3D11_VIDEO_PROCESSOR_CONTENT_DESC contentDesc{};
                     contentDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
@@ -1018,11 +1099,20 @@ int main(int argc, char** argv) {
                     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovDesc{};
                     ovDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
 
-                    if (FAILED(device.As(videoDevice)) ||
-                        FAILED(ctx.As(videoCtx)) ||
-                        FAILED(videoDevice->CreateVideoProcessorEnumerator(&contentDesc, vpEnum.GetAddressOf())) ||
-                        FAILED(videoDevice->CreateVideoProcessor(vpEnum.Get(), 0, vp.GetAddressOf())) ||
-                        FAILED(videoDevice->CreateVideoProcessorOutputView(nv12Tex.Get(), vpEnum.Get(), &ovDesc, vpOutView.GetAddressOf()))) {
+                    bool vpOk = SUCCEEDED(device.As(videoDevice)) &&
+                        SUCCEEDED(ctx.As(videoCtx)) &&
+                        SUCCEEDED(videoDevice->CreateVideoProcessorEnumerator(&contentDesc, vpEnum.GetAddressOf())) &&
+                        SUCCEEDED(videoDevice->CreateVideoProcessor(vpEnum.Get(), 0, vp.GetAddressOf()));
+                    if (vpOk) {
+                        for (int i = 0; i < kNv12PoolSize; ++i) {
+                            if (FAILED(videoDevice->CreateVideoProcessorOutputView(nv12Pool[i].Get(), vpEnum.Get(), &ovDesc, vpOutViews[i].GetAddressOf()))) {
+                                vpOk = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!vpOk) {
                         std::cerr << "ID3D11VideoProcessor init failed\n";
                         exitCode = 1;
                     } else {
@@ -1039,12 +1129,13 @@ int main(int argc, char** argv) {
                                 device->CreateTexture2D(&stDesc, nullptr, nv12Staging.GetAddressOf());
                             }
 
-                            auto encodeCurrentNv12 = [&](bool forceIdr, LONGLONG sampleTimeHns) -> bool {
+                            auto encodeNv12At = [&](int poolIdx, bool forceIdr, LONGLONG sampleTimeHns) -> bool {
+                                ID3D11Texture2D* targetTex = nv12Pool[poolIdx].Get();
                                 ComPtr<IMFSample> sample;
                                 if (FAILED(MFCreateSample(sample.GetAddressOf()))) return true;
                                 ComPtr<IMFMediaBuffer> mbuf;
                                 if (enc.useD3dInput) {
-                                    if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12Tex.Get(), 0, FALSE, mbuf.GetAddressOf()))) {
+                                    if (FAILED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), targetTex, 0, FALSE, mbuf.GetAddressOf()))) {
                                         return true;
                                     }
                                     ComPtr<IMF2DBuffer> b2d;
@@ -1053,7 +1144,7 @@ int main(int argc, char** argv) {
                                         mbuf->SetCurrentLength(maxLen);
                                     }
                                 } else if (nv12Staging) {
-                                    ctx->CopyResource(nv12Staging.Get(), nv12Tex.Get());
+                                    ctx->CopyResource(nv12Staging.Get(), targetTex);
                                     D3D11_MAPPED_SUBRESOURCE mapped{};
                                     if (FAILED(ctx->Map(nv12Staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return true;
                                     const DWORD ySize = static_cast<DWORD>(outW * outH);
@@ -1085,6 +1176,8 @@ int main(int argc, char** argv) {
 
                             CursorShapeCache cursor;
                             bool haveFrame = false;
+                            int nextPoolIdx = 0;
+                            int lastPoolIdx = 0;
                             int frameIntervalMs = std::max(1, 1000 / cfg.fps);
                             while (!g_quit.load()) {
                                 if (!dupl) {
@@ -1105,7 +1198,7 @@ int main(int argc, char** argv) {
                                 if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
                                     if (idrNow && haveFrame) {
                                         LONGLONG ts = static_cast<LONGLONG>(currentPtsMs()) * 10000LL;
-                                        if (!encodeCurrentNv12(true, ts)) break;
+                                        if (!encodeNv12At(lastPoolIdx, true, ts)) break;
                                     }
                                     continue;
                                 }
@@ -1172,7 +1265,9 @@ int main(int argc, char** argv) {
                                         D3D11_VIDEO_PROCESSOR_STREAM st{};
                                         st.Enable = TRUE;
                                         st.pInputSurface = vpInView.Get();
-                                        videoCtx->VideoProcessorBlt(vp.Get(), vpOutView.Get(), 0, 1, &st);
+                                        videoCtx->VideoProcessorBlt(vp.Get(), vpOutViews[nextPoolIdx].Get(), 0, 1, &st);
+                                        lastPoolIdx = nextPoolIdx;
+                                        nextPoolIdx = (nextPoolIdx + 1) % kNv12PoolSize;
                                         haveFrame = true;
                                     }
                                 }
@@ -1180,7 +1275,7 @@ int main(int argc, char** argv) {
                                 dupl->ReleaseFrame();
                                 if (haveFrame) {
                                     LONGLONG ts = static_cast<LONGLONG>(currentPtsMs()) * 10000LL;
-                                    if (!encodeCurrentNv12(idrNow, ts)) break;
+                                    if (!encodeNv12At(lastPoolIdx, idrNow, ts)) break;
                                 }
                             }
                             enc.mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
