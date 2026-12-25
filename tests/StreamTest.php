@@ -108,6 +108,63 @@ final class StreamTest extends TestCase
         self::assertSame(15_500, $h2['profile']->bitrateKbps);
     }
 
+    public function testReceiverFeedbackFromArrayLossFallbackPrecedenceAndClamping(): void
+    {
+        // Primary packet_loss_percent used directly
+        $primary = ReceiverFeedback::fromArray([
+            'session_id' => 's-primary',
+            'last_received_frame_id' => 12,
+            'rtt_ms' => 30.0,
+            'jitter_ms' => 2.5,
+            'packet_loss_percent' => 3.5,
+            'estimated_receive_mbps' => 12.0,
+            'request_idr' => true,
+        ]);
+        self::assertSame(3.5, $primary->packetLossPercent);
+        self::assertTrue($primary->requestIdr);
+
+        // Fallback to loss_ratio * 100 when packet_loss_percent is absent
+        $fallbackAbsent = ReceiverFeedback::fromArray([
+            'session_id' => 's-fallback-absent',
+            'loss_ratio' => 0.06,
+        ]);
+        self::assertEqualsWithDelta(6.0, $fallbackAbsent->packetLossPercent, 1e-9);
+
+        // Fallback to loss_ratio * 100 when packet_loss_percent is null
+        $fallbackNull = ReceiverFeedback::fromArray([
+            'session_id' => 's-fallback-null',
+            'packet_loss_percent' => null,
+            'loss_ratio' => 0.025,
+        ]);
+        self::assertEqualsWithDelta(2.5, $fallbackNull->packetLossPercent, 1e-9);
+
+        // Primary takes precedence even when packet_loss_percent is 0.0
+        $precedence = ReceiverFeedback::fromArray([
+            'session_id' => 's-precedence',
+            'packet_loss_percent' => 0.0,
+            'loss_ratio' => 0.5,
+        ]);
+        self::assertSame(0.0, $precedence->packetLossPercent);
+
+        // Neither field present defaults to 0.0
+        $defaultZero = ReceiverFeedback::fromArray(['session_id' => 's-empty']);
+        self::assertSame(0.0, $defaultZero->packetLossPercent);
+
+        // Clamping for packet_loss_percent and loss_ratio out of bounds
+        self::assertSame(0.0, ReceiverFeedback::fromArray(['packet_loss_percent' => -5.0])->packetLossPercent);
+        self::assertSame(100.0, ReceiverFeedback::fromArray(['packet_loss_percent' => 125.0])->packetLossPercent);
+        self::assertSame(0.0, ReceiverFeedback::fromArray(['loss_ratio' => -0.2])->packetLossPercent);
+        self::assertSame(100.0, ReceiverFeedback::fromArray(['loss_ratio' => 1.5])->packetLossPercent);
+
+        // End-to-end ABR reaction with legacy loss_ratio payload
+        $abr = new AdaptiveBitrateController();
+        $profile = StreamProfile::presets()['1080p60_balanced'];
+        $res = $abr->evaluate($profile, $fallbackAbsent, hardCapKbps: 12_000);
+        self::assertSame(7_800, $res['profile']->bitrateKbps);
+        self::assertSame('severe_drop_tier_down', $res['action']);
+        self::assertTrue($res['request_idr']);
+    }
+
     public function testNativeCaptureProbeAndCrossOsFfmpegCommandBuilder(): void
     {
         $winProbe = NativeCaptureProbe::parseFfmpegEncoders(" V..... hevc_nvenc\n V..... h264_amf\n V..... h264_qsv\n A..... libopus\n", OsEnvironment::Windows);
