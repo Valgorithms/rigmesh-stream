@@ -23,6 +23,7 @@ use Valgorithms\Rigmesh\Stream\Model\ReceiverFeedback;
 use Valgorithms\Rigmesh\Stream\Model\StreamProfile;
 use Valgorithms\Rigmesh\Stream\Model\StreamSessionDescriptor;
 use Valgorithms\Rigmesh\Stream\Packet\MediaPacketCodec;
+use Valgorithms\Rigmesh\Stream\Policy\GuestStreamQuotaEnforcer;
 use Valgorithms\Rigmesh\Transport\TcpTransportServer;
 use Valgorithms\Rigmesh\Transport\Wan\RelayPeerEndpoint;
 use Valgorithms\Rigmesh\Transport\Wan\UdpTransportServer;
@@ -35,7 +36,8 @@ use Valgorithms\Rigmesh\Transport\Wan\UdpTransportServer;
  * - listenUdp() and connectRelay() require SharePolicy::networkEnabled && SharePolicy::wanEnabled
  *
  * Enforces CapabilityScope::StreamView, application allowlists, SharePolicy::maxWanBitrateKbps
- * hard ceilings, live TrustStore revocation checks, and emergency stop on every frame/RPC.
+ * hard ceilings, optional per-guest GuestStreamQuotaEnforcer limits (FPS, bitrate, TTL,
+ * virtual-display-only), live TrustStore revocation checks, and emergency stop on every frame/RPC.
  */
 final class StreamServer
 {
@@ -44,18 +46,41 @@ final class StreamServer
     private ?TcpTransportServer $tcpServer = null;
     private ?UdpTransportServer $udpServer = null;
     private ?RelayPeerEndpoint $relayEndpoint = null;
+    private ?GuestStreamQuotaEnforcer $quotaEnforcer = null;
+    /** @var array<int|string, mixed>|null */
+    private ?array $availableDisplays = null;
 
-    /** @var array<string, array{desc: StreamSessionDescriptor, next_video_id: int, next_audio_id: int}> */
+    /** @var array<string, array{desc: StreamSessionDescriptor, next_video_id: int, next_audio_id: int, max_fps: int|null, max_session_seconds: int|null}> */
     private array $sessions = [];
 
+    /**
+     * @param array<int|string, mixed>|null $availableDisplays
+     */
     public function __construct(
         private readonly CaptureEncoderInterface $encoder,
         private readonly SharePolicy $policy,
         private readonly TrustStore $trustStore,
         private readonly OsEnvironment $osEnv = OsEnvironment::Unknown,
         ?AdaptiveBitrateController $abr = null,
+        ?GuestStreamQuotaEnforcer $quotaEnforcer = null,
+        ?array $availableDisplays = null,
     ) {
         $this->abr = $abr ?? new AdaptiveBitrateController();
+        $this->quotaEnforcer = $quotaEnforcer;
+        $this->availableDisplays = $availableDisplays;
+    }
+
+    public function setGuestStreamQuotaEnforcer(?GuestStreamQuotaEnforcer $enforcer): void
+    {
+        $this->quotaEnforcer = $enforcer;
+    }
+
+    /**
+     * @param array<int|string, mixed>|null $displays
+     */
+    public function setAvailableDisplays(?array $displays): void
+    {
+        $this->availableDisplays = $displays;
     }
 
     public function listenTcp(DeviceIdentity $identity, string $uri = '127.0.0.1:0', ?LoopInterface $loop = null): string
@@ -164,15 +189,45 @@ final class StreamServer
         }
     }
 
+    /**
+     * @param array{
+     *   session_elapsed_seconds?: int,
+     *   requested_duration_seconds?: int,
+     *   is_virtual_display?: bool|null,
+     *   displays?: array<int|string, mixed>,
+     *   requested_display_index?: int|null
+     * } $quotaContext
+     */
     public function openSessionDirect(
         string $peerId,
         string $applicationId,
         ?StreamProfile $requestedProfile = null,
         NetworkScope $networkScope = NetworkScope::Loopback,
+        array $quotaContext = [],
     ): StreamSessionDescriptor {
         $cap = max(AdaptiveBitrateController::MIN_BITRATE_KBPS, $this->policy->maxWanBitrateKbps);
         $base = $requestedProfile ?? StreamProfile::presets()['720p60_wan'];
         $clamped = $base->withBitrateKbps(min($base->bitrateKbps, $cap));
+        $maxFps = null;
+        $maxSessionSeconds = null;
+
+        if ($this->quotaEnforcer !== null) {
+            $ctx = $quotaContext;
+            if (!array_key_exists('displays', $ctx) && $this->availableDisplays !== null) {
+                $ctx['displays'] = $this->availableDisplays;
+            }
+            $quotaEval = $this->quotaEnforcer->evaluate($peerId, $clamped, $ctx);
+            if (!$quotaEval['allowed']) {
+                throw new RuntimeException(implode(' ', $quotaEval['reasons']));
+            }
+            $clamped = $quotaEval['profile'];
+            if ($quotaEval['effective_max_bitrate_kbps'] !== null) {
+                $cap = min($cap, $quotaEval['effective_max_bitrate_kbps']);
+            }
+            $maxFps = $quotaEval['effective_max_fps'];
+            $maxSessionSeconds = $quotaEval['effective_max_session_seconds'];
+        }
+
         $this->encoder->configure($clamped);
         $this->encoder->requestKeyframe();
 
@@ -190,7 +245,13 @@ final class StreamServer
             provenance: $this->encoder->provenance(),
             osEnv: $this->osEnv,
         );
-        $this->sessions[$sessionId] = ['desc' => $desc, 'next_video_id' => 1, 'next_audio_id' => 1];
+        $this->sessions[$sessionId] = [
+            'desc' => $desc,
+            'next_video_id' => 1,
+            'next_audio_id' => 1,
+            'max_fps' => $maxFps,
+            'max_session_seconds' => $maxSessionSeconds,
+        ];
 
         return $desc;
     }
@@ -204,10 +265,30 @@ final class StreamServer
         if ($state === null || !$state['desc']->active) {
             throw new RuntimeException("Unknown or closed stream session '{$feedback->sessionId}'.");
         }
+        if ($this->isSessionExpired($state)) {
+            $this->closeSessionDirect($feedback->sessionId);
+            throw new RuntimeException("Stream session '{$feedback->sessionId}' exceeded guest TTL quota.");
+        }
         $old = $state['desc'];
         $hardCap = min($old->maxAllowedBitrateKbps, max(AdaptiveBitrateController::MIN_BITRATE_KBPS, $this->policy->maxWanBitrateKbps));
         $eval = $this->abr->evaluate($old->profile, $feedback, $hardCap);
-        $this->encoder->configure($eval['profile']);
+        $nextProfile = $eval['profile'];
+        if ($state['max_fps'] !== null && $nextProfile->fps > $state['max_fps']) {
+            $nextProfile = new StreamProfile(
+                width: $nextProfile->width,
+                height: $nextProfile->height,
+                fps: $state['max_fps'],
+                bitrateKbps: $nextProfile->bitrateKbps,
+                videoCodec: $nextProfile->videoCodec,
+                audioCodec: $nextProfile->audioCodec,
+                audioBitrateKbps: $nextProfile->audioBitrateKbps,
+                audioChannels: $nextProfile->audioChannels,
+                audioSampleRateHz: $nextProfile->audioSampleRateHz,
+                keyframeIntervalFrames: $nextProfile->keyframeIntervalFrames,
+                maxPacketBytes: $nextProfile->maxPacketBytes,
+            );
+        }
+        $this->encoder->configure($nextProfile);
         if ($eval['request_idr']) {
             $this->encoder->requestKeyframe();
         }
@@ -216,7 +297,7 @@ final class StreamServer
             peerId: $old->peerId,
             applicationId: $old->applicationId,
             networkScope: $old->networkScope,
-            profile: $eval['profile'],
+            profile: $nextProfile,
             maxAllowedBitrateKbps: $hardCap,
             active: $old->active,
             idrPending: $old->idrPending || $eval['request_idr'],
@@ -356,6 +437,11 @@ final class StreamServer
         if ($state === null || !$state['desc']->active) {
             return 0;
         }
+        if ($this->isSessionExpired($state)) {
+            $this->closeSessionDirect($sessionId);
+
+            return 0;
+        }
         $desc = $state['desc'];
         if (!$this->trustStore->isTrusted($desc->peerId)) {
             $this->closeSessionDirect($sessionId);
@@ -456,7 +542,14 @@ final class StreamServer
         $requested = isset($frame->header['profile']) && is_array($frame->header['profile'])
             ? StreamProfile::fromArray($frame->header['profile'])
             : null;
-        $desc = $this->openSessionDirect($remotePeerId, $appId, $requested, $networkScope);
+        $quotaContext = [];
+        if (isset($frame->header['requested_display_index']) && is_int($frame->header['requested_display_index'])) {
+            $quotaContext['requested_display_index'] = $frame->header['requested_display_index'];
+        }
+        if (isset($frame->header['requested_duration_seconds']) && is_int($frame->header['requested_duration_seconds'])) {
+            $quotaContext['requested_duration_seconds'] = $frame->header['requested_duration_seconds'];
+        }
+        $desc = $this->openSessionDirect($remotePeerId, $appId, $requested, $networkScope, $quotaContext);
 
         return new Frame(['ok' => true, 'session' => $desc->toArray()]);
     }
@@ -467,6 +560,11 @@ final class StreamServer
         $state = $this->sessions[$sessionId] ?? null;
         if ($state === null || !$state['desc']->active || $state['desc']->peerId !== $remotePeerId) {
             return new Frame(['error' => 'stream session not found or unauthorized']);
+        }
+        if ($this->isSessionExpired($state)) {
+            $this->closeSessionDirect($sessionId);
+
+            return new Frame(['error' => 'stream session TTL expired']);
         }
         $peer = $this->trustStore->get($remotePeerId);
         if ($peer === null) {
@@ -499,6 +597,11 @@ final class StreamServer
         if ($state === null || !$state['desc']->active || $state['desc']->peerId !== $remotePeerId) {
             return new Frame(['error' => 'stream session not found or unauthorized']);
         }
+        if ($this->isSessionExpired($state)) {
+            $this->closeSessionDirect($fb->sessionId);
+
+            return new Frame(['error' => 'stream session TTL expired']);
+        }
         $peer = $this->trustStore->get($remotePeerId);
         if ($peer === null) {
             return new Frame(['error' => 'untrusted peer']);
@@ -530,6 +633,11 @@ final class StreamServer
         if ($state === null || !$state['desc']->active || $state['desc']->peerId !== $remotePeerId) {
             return new Frame(['error' => 'stream session not found or unauthorized']);
         }
+        if ($this->isSessionExpired($state)) {
+            $this->closeSessionDirect($sessionId);
+
+            return new Frame(['error' => 'stream session TTL expired']);
+        }
         $peer = $this->trustStore->get($remotePeerId);
         if ($peer === null) {
             return new Frame(['error' => 'untrusted peer']);
@@ -556,6 +664,24 @@ final class StreamServer
         }
 
         return new Frame(['ok' => true, 'closed' => $this->closeSessionDirect($sessionId)]);
+    }
+
+    /**
+     * @param array{desc: StreamSessionDescriptor, next_video_id: int, next_audio_id: int, max_fps: int|null, max_session_seconds: int|null} $state
+     */
+    private function isSessionExpired(array $state, ?int $nowUnix = null): bool
+    {
+        $maxSessionSeconds = $state['max_session_seconds'];
+        if ($maxSessionSeconds === null) {
+            return false;
+        }
+        if ($maxSessionSeconds <= 0) {
+            return true;
+        }
+
+        $now = $nowUnix ?? time();
+
+        return ($now - $state['desc']->startedAtUnix) >= $maxSessionSeconds;
     }
 
     private function closeSessionsForPeer(string $peerId): void

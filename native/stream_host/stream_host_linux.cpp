@@ -121,7 +121,27 @@ void startStdinControlThread() {
     }).detach();
 }
 
-int runSelfTest() {
+void printUsage(const char* argv0) {
+    std::cout
+        << "Usage: " << (argv0 ? argv0 : "rigmesh_stream_host") << " [options]\n"
+        << "Options:\n"
+        << "  --tcp <host:port>          Target RMH1 TCP endpoint\n"
+        << "  --width <px>               Target width\n"
+        << "  --height <px>              Target height\n"
+        << "  --fps <N>                  Target frame rate (5-120, default 30)\n"
+        << "  --bitrate <kbps>           Target bitrate in kbps (500-50000, default 4000)\n"
+        << "  --gop <frames>             Keyframe interval (default 600)\n"
+        << "  --draw-mouse <0|1>         Composite cursor (default 1)\n"
+        << "  --audio <0|1>              Stream audio (default 1)\n"
+        << "  --encoder <auto|hw|sw>     Encoder preference\n"
+        << "  --display-index <N>        Capture display index (non-negative int, default 0)\n"
+        << "  --virtual-display-only     Require a virtual/IDD display; refuse physical fallback\n"
+        << "  --synthetic-test           Emit synthetic Annex-B H.264 + IMA-ADPCM frames\n"
+        << "  --dry-run --self-test      Run protocol/codec self-test and exit\n"
+        << "  -h, --help                 Show this help message\n";
+}
+
+int runSelfTest(int displayIndex, bool virtualDisplayOnly) {
     Rmh1Header in{kKindVideo, kFlagKeyframe, kMetaCodecH264, 12345u, 6789u};
     auto raw = encodeRmh1Header(in);
     Rmh1Header out{};
@@ -139,6 +159,14 @@ int runSelfTest() {
         std::cerr << "Control parser self-test failed\n";
         return 1;
     }
+    int parsedIdx = -1;
+    if (!parseDisplayIndexArg("0", parsedIdx) || parsedIdx != 0 ||
+        parseDisplayIndexArg("-1", parsedIdx) ||
+        !isVirtualDisplayName("IddSampleDriver") ||
+        isVirtualDisplayName("NVIDIA GeForce RTX 4090")) {
+        std::cerr << "Display option self-test failed\n";
+        return 1;
+    }
     std::vector<int16_t> pcm(kAudioBlockSamples * 2);
     for (size_t i = 0; i < kAudioBlockSamples; ++i) {
         double t = static_cast<double>(i) / static_cast<double>(kAudioSampleRate);
@@ -154,7 +182,9 @@ int runSelfTest() {
         std::cerr << "ADPCM self-test failed\n";
         return 1;
     }
-    std::cout << "SELF_TEST_OK backend=linux-synthetic-dry-run\n";
+    std::cout << "SELF_TEST_OK backend=linux-synthetic-dry-run"
+              << " display_index=" << displayIndex
+              << " virtual_display_only=" << (virtualDisplayOnly ? 1 : 0) << "\n";
     std::cout.flush();
     return 0;
 }
@@ -166,15 +196,20 @@ int main(int argc, char** argv) {
     int fps = 30;
     int bitrateKbps = 4000;
     int gop = 600;
+    int displayIndex = 0;
+    bool virtualDisplayOnly = false;
     bool drawMouse = true;
     bool audioEnabled = true;
     bool dryRun = false;
     bool selfTest = false;
     bool syntheticTest = false;
+    bool showHelp = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--tcp" && i + 1 < argc) {
+        if (arg == "--help" || arg == "-h") {
+            showHelp = true;
+        } else if (arg == "--tcp" && i + 1 < argc) {
             tcpAddr = argv[++i];
         } else if ((arg == "--width" || arg == "--height" || arg == "--encoder") && i + 1 < argc) {
             ++i;
@@ -188,6 +223,17 @@ int main(int argc, char** argv) {
             drawMouse = std::atoi(argv[++i]) != 0;
         } else if (arg == "--audio" && i + 1 < argc) {
             audioEnabled = std::atoi(argv[++i]) != 0;
+        } else if (arg == "--display-index") {
+            if (i + 1 >= argc) {
+                std::cerr << "--display-index requires a non-negative integer\n";
+                return 1;
+            }
+            if (!parseDisplayIndexArg(argv[++i], displayIndex)) {
+                std::cerr << "Invalid --display-index value: must be a non-negative integer\n";
+                return 1;
+            }
+        } else if (arg == "--virtual-display-only") {
+            virtualDisplayOnly = true;
         } else if (arg == "--dry-run") {
             dryRun = true;
         } else if (arg == "--self-test") {
@@ -197,17 +243,32 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (showHelp) {
+        printUsage(argv[0]);
+        return 0;
+    }
     if (dryRun || selfTest) {
-        return runSelfTest();
+        return runSelfTest(displayIndex, virtualDisplayOnly);
     }
     if (!syntheticTest) {
-        std::cerr << "Live capture is implemented on Windows (DXGI + Media Foundation); use --dry-run --self-test or --synthetic-test on Linux.\n";
+        std::cerr << "Live capture is implemented on Windows (DXGI + Media Foundation); use --dry-run --self-test or --synthetic-test on Linux."
+                  << " (display_index=" << displayIndex
+                  << " virtual_display_only=" << (virtualDisplayOnly ? 1 : 0) << ")\n";
         return 2;
     }
     if (tcpAddr.empty()) {
         std::cerr << "--tcp is required\n";
         return 1;
     }
+
+    std::cerr << "rigmesh_stream_host starting backend=linux-synthetic"
+              << " display_index=" << displayIndex
+              << " virtual_display_only=" << (virtualDisplayOnly ? 1 : 0)
+              << " fps=" << fps
+              << " bitrate_kbps=" << bitrateKbps
+              << " gop=" << gop
+              << " draw_mouse=" << (drawMouse ? 1 : 0)
+              << " audio=" << (audioEnabled ? 1 : 0) << "\n";
 
     g_drawMouse.store(drawMouse ? 1 : 0);
     g_audioEnabled.store(audioEnabled ? 1 : 0);

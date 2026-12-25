@@ -138,11 +138,15 @@ struct HostConfig {
     int fps = 60;
     int bitrateKbps = 8000;
     int gop = 600;
+    int displayIndex = 0;
+    bool displayIndexExplicit = false;
+    bool virtualDisplayOnly = false;
     bool drawMouse = true;
     bool audioEnabled = true;
     std::string encoderMode = "auto"; // auto | hw | sw
     bool dryRun = false;
     bool selfTest = false;
+    bool showHelp = false;
 };
 
 // Local GUID copies for cross-compiler MinGW/MSVC safety.
@@ -870,7 +874,150 @@ DWORD WINAPI wasapiLoopbackThreadProc(LPVOID) {
     return 0;
 }
 
-int runSelfTest() {
+void printUsage(const char* argv0) {
+    std::cout
+        << "Usage: " << (argv0 ? argv0 : "rigmesh_stream_host.exe") << " [options]\n"
+        << "Options:\n"
+        << "  --tcp <host:port>          Target RMH1 TCP loopback endpoint\n"
+        << "  --width <px>               Target max width (160-3840, default 1280)\n"
+        << "  --height <px>              Target max height (120-2160, default 720)\n"
+        << "  --fps <N>                  Target frame rate (5-120, default 60)\n"
+        << "  --bitrate <kbps>           Target bitrate in kbps (500-50000, default 8000)\n"
+        << "  --gop <frames>             Keyframe interval (default 600)\n"
+        << "  --draw-mouse <0|1>         Composite cursor (default 1)\n"
+        << "  --audio <0|1>              Stream WASAPI loopback audio (default 1)\n"
+        << "  --encoder <auto|hw|sw>     Media Foundation encoder mode (default auto)\n"
+        << "  --display-index <N>        DXGI output index (non-negative int, default 0)\n"
+        << "  --virtual-display-only     Require a virtual/IDD display; refuse physical fallback\n"
+        << "  --dry-run --self-test      Run protocol/codec self-test and exit\n"
+        << "  -h, --help                 Show this help message\n";
+}
+
+std::string wideToUtf8(const wchar_t* ws) {
+    if (!ws || ws[0] == L'\0') {
+        return {};
+    }
+    int needed = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, &out[0], needed, nullptr, nullptr);
+    return out;
+}
+
+struct EnumeratedDxgiDisplay {
+    int globalIndex = 0;
+    ComPtr<IDXGIAdapter1> adapter;
+    ComPtr<IDXGIOutput> output;
+    bool isVirtual = false;
+};
+
+bool selectDxgiDisplay(
+    const HostConfig& cfg,
+    ComPtr<IDXGIAdapter1>& outAdapter,
+    ComPtr<IDXGIOutput>& outOutput,
+    int& outSelectedIndex,
+    bool& outIsVirtual,
+    std::string& outError
+) {
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))) || !factory) {
+        outError = "CreateDXGIFactory1 failed";
+        return false;
+    }
+
+    std::vector<EnumeratedDxgiDisplay> displays;
+    for (UINT adapterIdx = 0; ; ++adapterIdx) {
+        ComPtr<IDXGIAdapter1> adapter;
+        HRESULT ahr = factory->EnumAdapters1(adapterIdx, adapter.GetAddressOf());
+        if (ahr == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        if (FAILED(ahr) || !adapter) {
+            continue;
+        }
+        DXGI_ADAPTER_DESC1 adapterDesc{};
+        std::string adapterName;
+        if (SUCCEEDED(adapter->GetDesc1(&adapterDesc))) {
+            adapterName = wideToUtf8(adapterDesc.Description);
+        }
+
+        for (UINT outputIdx = 0; ; ++outputIdx) {
+            ComPtr<IDXGIOutput> output;
+            HRESULT ohr = adapter->EnumOutputs(outputIdx, output.GetAddressOf());
+            if (ohr == DXGI_ERROR_NOT_FOUND) {
+                break;
+            }
+            if (FAILED(ohr) || !output) {
+                continue;
+            }
+            DXGI_OUTPUT_DESC outputDesc{};
+            std::string outputName;
+            if (SUCCEEDED(output->GetDesc(&outputDesc))) {
+                outputName = wideToUtf8(outputDesc.DeviceName);
+            }
+            const bool isVirtual = isVirtualDisplayName(adapterName) || isVirtualDisplayName(outputName);
+            displays.push_back(EnumeratedDxgiDisplay{
+                static_cast<int>(displays.size()),
+                adapter,
+                output,
+                isVirtual,
+            });
+        }
+    }
+
+    if (displays.empty()) {
+        outError = cfg.virtualDisplayOnly
+            ? "No virtual/IDD display detected (0 DXGI outputs); refusing fallback"
+            : "No DXGI display outputs detected";
+        return false;
+    }
+
+    const EnumeratedDxgiDisplay* chosen = nullptr;
+    if (cfg.virtualDisplayOnly) {
+        if (cfg.displayIndexExplicit) {
+            if (cfg.displayIndex < 0 || static_cast<size_t>(cfg.displayIndex) >= displays.size()) {
+                outError = "Invalid --display-index " + std::to_string(cfg.displayIndex) +
+                    ": detected " + std::to_string(displays.size()) + " DXGI output(s)";
+                return false;
+            }
+            const auto& candidate = displays[static_cast<size_t>(cfg.displayIndex)];
+            if (!candidate.isVirtual) {
+                outError = "Requested --display-index " + std::to_string(cfg.displayIndex) +
+                    " is physical, but --virtual-display-only was specified; refusing fallback";
+                return false;
+            }
+            chosen = &candidate;
+        } else {
+            for (const auto& candidate : displays) {
+                if (candidate.isVirtual) {
+                    chosen = &candidate;
+                    break;
+                }
+            }
+            if (!chosen) {
+                outError = "No virtual/IDD display adapter/output detected (--virtual-display-only); refusing fallback to physical monitor";
+                return false;
+            }
+        }
+    } else {
+        if (cfg.displayIndex < 0 || static_cast<size_t>(cfg.displayIndex) >= displays.size()) {
+            outError = "Invalid --display-index " + std::to_string(cfg.displayIndex) +
+                ": detected " + std::to_string(displays.size()) + " DXGI output(s)";
+            return false;
+        }
+        chosen = &displays[static_cast<size_t>(cfg.displayIndex)];
+    }
+
+    outAdapter = chosen->adapter;
+    outOutput = chosen->output;
+    outSelectedIndex = chosen->globalIndex;
+    outIsVirtual = chosen->isVirtual;
+    return true;
+}
+
+int runSelfTest(const HostConfig& cfg) {
     Rmh1Header in{kKindVideo, kFlagKeyframe, kMetaCodecH264, 4096u, 1000u};
     auto raw = encodeRmh1Header(in);
     Rmh1Header out{};
@@ -881,6 +1028,14 @@ int runSelfTest() {
     if (parseControlCommand("IDR\n").type != ControlCmdType::Idr ||
         parseControlCommand("BITRATE 16000\n").value != 16000) {
         std::cerr << "Control self-test failed\n";
+        return 1;
+    }
+    int parsedIdx = -1;
+    if (!parseDisplayIndexArg("0", parsedIdx) || parsedIdx != 0 ||
+        parseDisplayIndexArg("-1", parsedIdx) ||
+        !isVirtualDisplayName("IddSampleDriver") ||
+        isVirtualDisplayName("NVIDIA GeForce RTX 4090")) {
+        std::cerr << "Display option self-test failed\n";
         return 1;
     }
     std::vector<int16_t> pcm(kAudioBlockSamples * 2);
@@ -904,7 +1059,9 @@ int runSelfTest() {
     if (SUCCEEDED(coHr)) {
         CoUninitialize();
     }
-    std::cout << "SELF_TEST_OK backend=win32-dxgi-mf-dry-run\n";
+    std::cout << "SELF_TEST_OK backend=win32-dxgi-mf-dry-run"
+              << " display_index=" << cfg.displayIndex
+              << " virtual_display_only=" << (cfg.virtualDisplayOnly ? 1 : 0) << "\n";
     std::cout.flush();
     return 0;
 }
@@ -915,26 +1072,79 @@ int main(int argc, char** argv) {
     HostConfig cfg;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--tcp" && i + 1 < argc) cfg.tcpAddr = argv[++i];
-        else if (arg == "--width" && i + 1 < argc) cfg.width = std::clamp(std::atoi(argv[++i]), 160, 3840);
-        else if (arg == "--height" && i + 1 < argc) cfg.height = std::clamp(std::atoi(argv[++i]), 120, 2160);
-        else if (arg == "--fps" && i + 1 < argc) cfg.fps = std::clamp(std::atoi(argv[++i]), 5, 120);
-        else if (arg == "--bitrate" && i + 1 < argc) cfg.bitrateKbps = std::clamp(std::atoi(argv[++i]), 500, 50000);
-        else if (arg == "--gop" && i + 1 < argc) cfg.gop = std::max(1, std::atoi(argv[++i]));
-        else if (arg == "--draw-mouse" && i + 1 < argc) cfg.drawMouse = std::atoi(argv[++i]) != 0;
-        else if (arg == "--audio" && i + 1 < argc) cfg.audioEnabled = std::atoi(argv[++i]) != 0;
-        else if (arg == "--encoder" && i + 1 < argc) cfg.encoderMode = argv[++i];
-        else if (arg == "--dry-run") cfg.dryRun = true;
-        else if (arg == "--self-test") cfg.selfTest = true;
+        if (arg == "--help" || arg == "-h") {
+            cfg.showHelp = true;
+        } else if (arg == "--tcp" && i + 1 < argc) {
+            cfg.tcpAddr = argv[++i];
+        } else if (arg == "--width" && i + 1 < argc) {
+            cfg.width = std::clamp(std::atoi(argv[++i]), 160, 3840);
+        } else if (arg == "--height" && i + 1 < argc) {
+            cfg.height = std::clamp(std::atoi(argv[++i]), 120, 2160);
+        } else if (arg == "--fps" && i + 1 < argc) {
+            cfg.fps = std::clamp(std::atoi(argv[++i]), 5, 120);
+        } else if (arg == "--bitrate" && i + 1 < argc) {
+            cfg.bitrateKbps = std::clamp(std::atoi(argv[++i]), 500, 50000);
+        } else if (arg == "--gop" && i + 1 < argc) {
+            cfg.gop = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--draw-mouse" && i + 1 < argc) {
+            cfg.drawMouse = std::atoi(argv[++i]) != 0;
+        } else if (arg == "--audio" && i + 1 < argc) {
+            cfg.audioEnabled = std::atoi(argv[++i]) != 0;
+        } else if (arg == "--encoder" && i + 1 < argc) {
+            cfg.encoderMode = argv[++i];
+        } else if (arg == "--display-index") {
+            if (i + 1 >= argc) {
+                std::cerr << "--display-index requires a non-negative integer\n";
+                return 1;
+            }
+            if (!parseDisplayIndexArg(argv[++i], cfg.displayIndex)) {
+                std::cerr << "Invalid --display-index value: must be a non-negative integer\n";
+                return 1;
+            }
+            cfg.displayIndexExplicit = true;
+        } else if (arg == "--virtual-display-only") {
+            cfg.virtualDisplayOnly = true;
+        } else if (arg == "--dry-run") {
+            cfg.dryRun = true;
+        } else if (arg == "--self-test") {
+            cfg.selfTest = true;
+        }
     }
 
+    if (cfg.showHelp) {
+        printUsage(argv[0]);
+        return 0;
+    }
     if (cfg.dryRun || cfg.selfTest) {
-        return runSelfTest();
+        return runSelfTest(cfg);
     }
     if (cfg.tcpAddr.empty()) {
         std::cerr << "--tcp is required\n";
         return 1;
     }
+
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    ComPtr<IDXGIAdapter1> selectedAdapter;
+    ComPtr<IDXGIOutput> selectedOutput;
+    int selectedDisplayIndex = cfg.displayIndex;
+    bool selectedIsVirtual = false;
+    std::string displayError;
+    if (!selectDxgiDisplay(cfg, selectedAdapter, selectedOutput, selectedDisplayIndex, selectedIsVirtual, displayError)) {
+        std::cerr << displayError << "\n";
+        if (SUCCEEDED(coHr)) CoUninitialize();
+        return 1;
+    }
+
+    std::cerr << "rigmesh_stream_host starting backend=win32-dxgi-mf"
+              << " display_index=" << selectedDisplayIndex
+              << " is_virtual=" << (selectedIsVirtual ? 1 : 0)
+              << " virtual_display_only=" << (cfg.virtualDisplayOnly ? 1 : 0)
+              << " fps=" << cfg.fps
+              << " bitrate_kbps=" << cfg.bitrateKbps
+              << " gop=" << cfg.gop
+              << " draw_mouse=" << (cfg.drawMouse ? 1 : 0)
+              << " audio=" << (cfg.audioEnabled ? 1 : 0) << "\n";
 
     SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     TimerPeriodGuard timerGuard;
@@ -945,12 +1155,18 @@ int main(int argc, char** argv) {
     WSADATA wsaData{};
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
         std::cerr << "WSAStartup failed\n";
+        selectedOutput.Reset();
+        selectedAdapter.Reset();
+        if (SUCCEEDED(coHr)) CoUninitialize();
         return 1;
     }
     g_sock = connectTcpLoopback(cfg.tcpAddr);
     if (g_sock == INVALID_SOCKET) {
         std::cerr << "Failed to connect TCP loopback\n";
         WSACleanup();
+        selectedOutput.Reset();
+        selectedAdapter.Reset();
+        if (SUCCEEDED(coHr)) CoUninitialize();
         return 1;
     }
 
@@ -960,13 +1176,22 @@ int main(int argc, char** argv) {
         audioThread = CreateThread(nullptr, 0, wasapiLoopbackThreadProc, nullptr, 0, nullptr);
     }
 
-    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     HRESULT mfHr = MFStartup(MF_VERSION);
     if (FAILED(mfHr)) {
         std::cerr << "MFStartup failed\n";
         g_quit.store(true);
         closesocket(g_sock);
+        g_sock = INVALID_SOCKET;
+        if (audioThread) {
+            WaitForSingleObject(audioThread, 500);
+            CloseHandle(audioThread);
+        }
+        if (stdinThread) {
+            CloseHandle(stdinThread);
+        }
         WSACleanup();
+        selectedOutput.Reset();
+        selectedAdapter.Reset();
         if (SUCCEEDED(coHr)) CoUninitialize();
         return 1;
     }
@@ -978,7 +1203,7 @@ int main(int argc, char** argv) {
         const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
         D3D_FEATURE_LEVEL gotLevel = D3D_FEATURE_LEVEL_11_0;
         HRESULT hr = D3D11CreateDevice(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            selectedAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
             D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
             levels, 2, D3D11_SDK_VERSION,
             device.GetAddressOf(), &gotLevel, ctx.GetAddressOf());
@@ -997,9 +1222,6 @@ int main(int argc, char** argv) {
                 dxgiMgr->ResetDevice(device.Get(), resetToken);
             }
 
-            ComPtr<IDXGIDevice> dxgiDevice;
-            ComPtr<IDXGIAdapter> adapter;
-            ComPtr<IDXGIOutput> output;
             ComPtr<IDXGIOutput1> output1;
             ComPtr<IDXGIOutputDuplication> dupl;
 
@@ -1009,11 +1231,7 @@ int main(int argc, char** argv) {
                 return SUCCEEDED(output1->DuplicateOutput(device.Get(), dupl.GetAddressOf())) && dupl;
             };
 
-            if (FAILED(device.As(dxgiDevice)) ||
-                FAILED(dxgiDevice->GetAdapter(adapter.GetAddressOf())) ||
-                FAILED(adapter->EnumOutputs(0, output.GetAddressOf())) ||
-                FAILED(output.As(output1)) ||
-                !acquireDupl()) {
+            if (FAILED(selectedOutput.As(output1)) || !acquireDupl()) {
                 std::cerr << "DXGI DuplicateOutput failed\n";
                 exitCode = 1;
             } else {
@@ -1302,6 +1520,8 @@ int main(int argc, char** argv) {
         CloseHandle(stdinThread);
     }
     MFShutdown();
+    selectedOutput.Reset();
+    selectedAdapter.Reset();
     if (SUCCEEDED(coHr)) CoUninitialize();
     WSACleanup();
     return exitCode;
