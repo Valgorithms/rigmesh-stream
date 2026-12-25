@@ -146,6 +146,7 @@ struct HostConfig {
     std::string encoderMode = "auto"; // auto | hw | sw
     bool dryRun = false;
     bool selfTest = false;
+    bool syntheticTest = false;
     bool showHelp = false;
 };
 
@@ -889,6 +890,7 @@ void printUsage(const char* argv0) {
         << "  --encoder <auto|hw|sw>     Media Foundation encoder mode (default auto)\n"
         << "  --display-index <N>        DXGI output index (non-negative int, default 0)\n"
         << "  --virtual-display-only     Require a virtual/IDD display; refuse physical fallback\n"
+        << "  --synthetic-test           Emit synthetic Annex-B H.264 + IMA-ADPCM frames\n"
         << "  --dry-run --self-test      Run protocol/codec self-test and exit\n"
         << "  -h, --help                 Show this help message\n";
 }
@@ -1066,6 +1068,105 @@ int runSelfTest(const HostConfig& cfg) {
     return 0;
 }
 
+int runSyntheticMode(const HostConfig& cfg) {
+    std::cerr << "rigmesh_stream_host starting backend=win32-synthetic"
+              << " display_index=" << cfg.displayIndex
+              << " virtual_display_only=" << (cfg.virtualDisplayOnly ? 1 : 0)
+              << " fps=" << cfg.fps
+              << " bitrate_kbps=" << cfg.bitrateKbps
+              << " gop=" << cfg.gop
+              << " draw_mouse=" << (cfg.drawMouse ? 1 : 0)
+              << " audio=" << (cfg.audioEnabled ? 1 : 0) << "\n";
+
+    TimerPeriodGuard timerGuard;
+    g_drawMouse.store(cfg.drawMouse ? 1 : 0);
+    g_audioEnabled.store(cfg.audioEnabled ? 1 : 0);
+    g_pendingBitrate.store(cfg.bitrateKbps);
+    g_quit.store(false);
+    g_forceIdr.store(false);
+    g_startTime = std::chrono::steady_clock::now();
+
+    WSADATA wsaData{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+        std::cerr << "WSAStartup failed\n";
+        return 1;
+    }
+    g_sock = connectTcpLoopback(cfg.tcpAddr);
+    if (g_sock == INVALID_SOCKET) {
+        std::cerr << "Failed to connect TCP loopback\n";
+        WSACleanup();
+        return 1;
+    }
+
+    HANDLE stdinThread = CreateThread(nullptr, 0, stdinControlThreadProc, nullptr, 0, nullptr);
+
+    // Minimal Annex-B H.264 SPS + PPS + IDR / P-slice payloads for end-to-end framing tests
+    const std::vector<uint8_t> spsPpsIdr = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F, 0x8D, 0x68, 0x05, 0x00, 0x5B, 0xA1,
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00, 0x10, 0x20, 0x30, 0x40,
+    };
+    const std::vector<uint8_t> pSlice = {
+        0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x24, 0x6C, 0x01, 0x02, 0x03, 0x04,
+    };
+
+    ImaAdpcmStereoEncoder audioEnc;
+    std::vector<int16_t> pcm(kAudioBlockSamples * 2);
+    uint64_t frameIdx = 0;
+    uint32_t audioTick = 0;
+    const auto interval = std::chrono::microseconds(1'000'000 / std::max(1, cfg.fps));
+
+    while (!g_quit.load()) {
+        const auto now = std::chrono::steady_clock::now();
+        const uint32_t ptsMs = currentPtsMs();
+
+        bool keyframe = (frameIdx == 0) || ((frameIdx % static_cast<uint64_t>(cfg.gop)) == 0) || g_forceIdr.exchange(false);
+        const auto& vPayload = keyframe ? spsPpsIdr : pSlice;
+        if (!sendRmh1(kKindVideo, keyframe ? kFlagKeyframe : 0, kMetaCodecH264, ptsMs, vPayload.data(), vPayload.size())) {
+            break;
+        }
+        frameIdx++;
+
+        if (g_audioEnabled.load() != 0) {
+            for (size_t i = 0; i < kAudioBlockSamples; ++i) {
+                double t = static_cast<double>(audioTick * kAudioBlockSamples + i) / static_cast<double>(kAudioSampleRate);
+                pcm[i * 2] = static_cast<int16_t>(std::sin(2.0 * 3.141592653589793 * 440.0 * t) * 8000.0);
+                pcm[i * 2 + 1] = static_cast<int16_t>(std::sin(2.0 * 3.141592653589793 * 660.0 * t) * 8000.0);
+            }
+            audioTick++;
+            auto blk = audioEnc.encodeBlock(pcm.data(), kAudioBlockSamples);
+            if (!sendRmh1(kKindAudio, 0, kMetaAudioImaAdpcm48kStereo, ptsMs, blk.data(), blk.size())) {
+                break;
+            }
+        }
+
+        // Sleep in <=2 ms slices so IDR/QUIT respond quickly
+        const auto deadline = now + interval;
+        while (!g_quit.load() && !g_forceIdr.load()) {
+            const auto current = std::chrono::steady_clock::now();
+            if (current >= deadline) {
+                break;
+            }
+            const auto remMs = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - current).count();
+            Sleep(static_cast<DWORD>(std::clamp<long long>(remMs, 1, 2)));
+        }
+    }
+
+    g_quit.store(true);
+    {
+        ScopedLock lock(g_sendLock);
+        if (g_sock != INVALID_SOCKET) {
+            closesocket(g_sock);
+            g_sock = INVALID_SOCKET;
+        }
+    }
+    if (stdinThread) {
+        CloseHandle(stdinThread);
+    }
+    WSACleanup();
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1108,6 +1209,8 @@ int main(int argc, char** argv) {
             cfg.dryRun = true;
         } else if (arg == "--self-test") {
             cfg.selfTest = true;
+        } else if (arg == "--synthetic-test") {
+            cfg.syntheticTest = true;
         }
     }
 
@@ -1121,6 +1224,9 @@ int main(int argc, char** argv) {
     if (cfg.tcpAddr.empty()) {
         std::cerr << "--tcp is required\n";
         return 1;
+    }
+    if (cfg.syntheticTest) {
+        return runSyntheticMode(cfg);
     }
 
     HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);

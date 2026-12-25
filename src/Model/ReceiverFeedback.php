@@ -38,12 +38,22 @@ final readonly class ReceiverFeedback
      */
     public static function fromArray(array $data): self
     {
+        if (isset($data['packet_loss_percent'])) {
+            $rawLossPercent = (float) $data['packet_loss_percent'];
+        } elseif (isset($data['loss_ratio'])) {
+            $rawLossPercent = (float) $data['loss_ratio'] * 100.0;
+        } else {
+            $rawLossPercent = 0.0;
+        }
+
+        $packetLossPercent = max(0.0, min(100.0, $rawLossPercent));
+
         return new self(
             sessionId: (string) ($data['session_id'] ?? ''),
             lastReceivedFrameId: (int) ($data['last_received_frame_id'] ?? 0),
             rttMs: (float) ($data['rtt_ms'] ?? 0.0),
             jitterMs: (float) ($data['jitter_ms'] ?? 0.0),
-            packetLossPercent: (float) ($data['packet_loss_percent'] ?? 0.0),
+            packetLossPercent: $packetLossPercent,
             estimatedReceiveMbps: (float) ($data['estimated_receive_mbps'] ?? 0.0),
             requestIdr: (bool) ($data['request_idr'] ?? false),
         );
