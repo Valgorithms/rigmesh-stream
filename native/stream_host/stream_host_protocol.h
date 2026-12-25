@@ -152,6 +152,145 @@ inline ControlCommand parseControlCommand(std::string_view line) {
     return {};
 }
 
+inline bool parseDisplayIndexArg(std::string_view sv, int& outIndex) {
+    if (sv.empty()) {
+        return false;
+    }
+    for (char ch : sv) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
+    int parsed = 0;
+    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size() || parsed < 0) {
+        return false;
+    }
+    outIndex = parsed;
+    return true;
+}
+
+inline bool isAsciiAlnum(char ch) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+inline bool isDisplayNameSep(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '_' || ch == '-';
+}
+
+inline bool containsBoundedToken(std::string_view lower, std::string_view token) {
+    size_t pos = 0;
+    while ((pos = lower.find(token, pos)) != std::string_view::npos) {
+        const bool leftOk = (pos == 0) || !isAsciiAlnum(lower[pos - 1]);
+        const size_t end = pos + token.size();
+        const bool rightOk = (end == lower.size()) || !isAsciiAlnum(lower[end]);
+        if (leftOk && rightOk) {
+            return true;
+        }
+        ++pos;
+    }
+    return false;
+}
+
+inline bool containsBoundedPair(std::string_view lower, std::string_view first, std::string_view second) {
+    size_t pos = 0;
+    while ((pos = lower.find(first, pos)) != std::string_view::npos) {
+        const bool leftOk = (pos == 0) || !isAsciiAlnum(lower[pos - 1]);
+        size_t sep = pos + first.size();
+        if (leftOk && sep < lower.size() && isDisplayNameSep(lower[sep])) {
+            while (sep < lower.size() && isDisplayNameSep(lower[sep])) {
+                ++sep;
+            }
+            if (lower.substr(sep, second.size()) == second) {
+                const size_t end = sep + second.size();
+                if (end == lower.size() || !isAsciiAlnum(lower[end])) {
+                    return true;
+                }
+            }
+        }
+        ++pos;
+    }
+    return false;
+}
+
+inline bool isVirtualDisplayName(std::string_view text) {
+    if (text.empty()) {
+        return false;
+    }
+    std::string lower;
+    lower.reserve(text.size());
+    for (char ch : text) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+
+    if (containsBoundedToken(lower, "iddsampledriver") ||
+        containsBoundedToken(lower, "vkms") ||
+        containsBoundedToken(lower, "dummy") ||
+        containsBoundedToken(lower, "usbmmidd") ||
+        containsBoundedToken(lower, "mttvdd")) {
+        return true;
+    }
+
+    if (containsBoundedPair(lower, "indirect", "display") ||
+        containsBoundedPair(lower, "idd", "driver") ||
+        containsBoundedPair(lower, "virtual", "display") ||
+        containsBoundedPair(lower, "virtual", "monitor") ||
+        containsBoundedPair(lower, "parsec", "virtual") ||
+        containsBoundedPair(lower, "sunshine", "virtual")) {
+        return true;
+    }
+
+    // Match "idd sample driver" with space/underscore/hyphen separators
+    {
+        size_t pos = 0;
+        while ((pos = lower.find("idd", pos)) != std::string::npos) {
+            const bool leftOk = (pos == 0) || !isAsciiAlnum(lower[pos - 1]);
+            size_t p = pos + 3;
+            if (leftOk && p < lower.size() && isDisplayNameSep(lower[p])) {
+                while (p < lower.size() && isDisplayNameSep(lower[p])) ++p;
+                if (lower.compare(p, 6, "sample") == 0) {
+                    p += 6;
+                    if (p < lower.size() && isDisplayNameSep(lower[p])) {
+                        while (p < lower.size() && isDisplayNameSep(lower[p])) ++p;
+                        if (lower.compare(p, 6, "driver") == 0) {
+                            const size_t end = p + 6;
+                            if (end == lower.size() || !isAsciiAlnum(lower[end])) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            ++pos;
+        }
+    }
+
+    // Match "virtual-1", "virtual1", etc.
+    {
+        size_t pos = 0;
+        while ((pos = lower.find("virtual", pos)) != std::string::npos) {
+            const bool leftOk = (pos == 0) || !isAsciiAlnum(lower[pos - 1]);
+            size_t p = pos + 7;
+            if (leftOk && p < lower.size()) {
+                if (lower[p] == '-') {
+                    ++p;
+                }
+                size_t digitsStart = p;
+                while (p < lower.size() && lower[p] >= '0' && lower[p] <= '9') {
+                    ++p;
+                }
+                if (p > digitsStart && (p == lower.size() || !isAsciiAlnum(lower[p]))) {
+                    return true;
+                }
+            }
+            ++pos;
+        }
+    }
+
+    return false;
+}
+
 inline constexpr std::array<int, 89> kImaStepTable = {
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17,
     19, 21, 23, 25, 28, 31, 34, 37, 41, 45,

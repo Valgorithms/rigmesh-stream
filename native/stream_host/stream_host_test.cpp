@@ -104,6 +104,40 @@ int main() {
     std::cout << "IMA_ADPCM_SNR_DB=" << snrDb << "\n";
     require(snrDb > 30.0, "IMA-ADPCM stereo SNR must exceed 30 dB");
 
+    // 6. Display index bounds-checked parser
+    int idx = -1;
+    require(parseDisplayIndexArg("0", idx) && idx == 0, "display index 0");
+    require(parseDisplayIndexArg("2", idx) && idx == 2, "display index 2");
+    require(parseDisplayIndexArg("42", idx) && idx == 42, "display index 42");
+    require(!parseDisplayIndexArg("", idx), "empty display index rejected");
+    require(!parseDisplayIndexArg("-1", idx), "negative display index rejected");
+    require(!parseDisplayIndexArg("+1", idx), "plus-signed display index rejected");
+    require(!parseDisplayIndexArg(" 1", idx), "leading-space display index rejected");
+    require(!parseDisplayIndexArg("1x", idx), "trailing-char display index rejected");
+    require(!parseDisplayIndexArg("abc", idx), "non-numeric display index rejected");
+    require(!parseDisplayIndexArg("99999999999999", idx), "overflow display index rejected");
+
+    // 7. Virtual/IDD display name detection
+    require(isVirtualDisplayName("Microsoft Indirect Display"), "Indirect Display detected");
+    require(isVirtualDisplayName("IddSampleDriver"), "IddSampleDriver detected");
+    require(isVirtualDisplayName("Idd_Sample_Driver"), "Idd_Sample_Driver detected");
+    require(isVirtualDisplayName("Parsec Virtual Display Adapter"), "Parsec Virtual detected");
+    require(isVirtualDisplayName("Sunshine Virtual Monitor"), "Sunshine Virtual detected");
+    require(isVirtualDisplayName("vkms"), "vkms detected");
+    require(isVirtualDisplayName("xf86-video-dummy"), "dummy detected");
+    require(isVirtualDisplayName("card0-Virtual-1"), "Virtual-1 detected");
+    require(isVirtualDisplayName("VIRTUAL1"), "VIRTUAL1 detected");
+    require(isVirtualDisplayName("USBMMIDD"), "USBMMIDD detected");
+    require(isVirtualDisplayName("MttVDD"), "MttVDD detected");
+    require(!isVirtualDisplayName(""), "empty name not virtual");
+    require(!isVirtualDisplayName("NVIDIA GeForce RTX 4090"), "physical NVIDIA not virtual");
+    require(!isVirtualDisplayName("AMD Radeon RX 7900 XTX"), "physical AMD not virtual");
+    require(!isVirtualDisplayName("Microsoft Basic Render Driver"), "basic render driver not virtual");
+    require(!isVirtualDisplayName("Hidden Display"), "hidden not matched as idd");
+    require(!isVirtualDisplayName("Middle Screen"), "middle not matched as idd");
+    require(!isVirtualDisplayName("DP-1"), "DP-1 not virtual");
+    require(!isVirtualDisplayName("HDMI-A-1"), "HDMI-A-1 not virtual");
+
     std::cout << "STREAM_HOST_UNIT_TESTS_OK\n";
     return 0;
 }
