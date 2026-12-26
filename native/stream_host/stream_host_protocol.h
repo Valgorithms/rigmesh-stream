@@ -152,6 +152,49 @@ inline ControlCommand parseControlCommand(std::string_view line) {
     return {};
 }
 
+inline constexpr int kMinBitrateKbps = 500;
+inline constexpr int kMaxBitrateKbps = 50000;
+inline constexpr uint32_t kMinVbvBufferBytes = 65536u;
+inline constexpr uint64_t kDefaultMinIdrIntervalMs = 500u;
+
+struct RateControlCaps {
+    uint32_t meanBitrateBps = 0;
+    uint32_t maxBitrateBps = 0;
+    uint32_t bufferSizeBytes = 0;
+};
+
+// Computes Media Foundation H.264 rate-control caps from a target bitrate in kbps.
+// Per Microsoft Codec API docs, CODECAPI_AVEncCommonBufferSize specifies the HRD/VBV
+// buffer size in BYTES for H.264 (unlike MPEG-1/2 where it is in bits). We size it
+// to ~250 ms at mean bitrate, floored at 64 KiB, and even-byte aligned (16-bit).
+inline RateControlCaps computeRateControlCaps(int bitrateKbps) {
+    const int clampedKbps = std::clamp(bitrateKbps, kMinBitrateKbps, kMaxBitrateKbps);
+    const uint64_t kbps = static_cast<uint64_t>(clampedKbps);
+    const uint32_t meanBps = static_cast<uint32_t>(kbps * 1000ull);
+    const uint32_t maxBps = static_cast<uint32_t>(kbps * 1250ull); // 1.25x burst cap
+    const uint32_t quarterSecBytes = static_cast<uint32_t>((kbps * 1000ull) / 8ull / 4ull);
+    const uint32_t alignedBytes = std::max(kMinVbvBufferBytes, quarterSecBytes) & ~1u;
+    return {meanBps, maxBps, alignedBytes};
+}
+
+// Returns true when a forced live IDR request should be issued.
+// Always allows the first forced IDR (hasLastIdr == false), and blocks repeat
+// requests until at least minIntervalMs have elapsed since lastIdrMs.
+inline bool shouldAllowForcedIdr(
+    uint64_t nowMs,
+    uint64_t lastIdrMs,
+    bool hasLastIdr,
+    uint64_t minIntervalMs = kDefaultMinIdrIntervalMs
+) {
+    if (!hasLastIdr) {
+        return true;
+    }
+    if (nowMs < lastIdrMs) {
+        return false;
+    }
+    return (nowMs - lastIdrMs) >= minIntervalMs;
+}
+
 inline bool parseDisplayIndexArg(std::string_view sv, int& outIndex) {
     if (sv.empty()) {
         return false;
