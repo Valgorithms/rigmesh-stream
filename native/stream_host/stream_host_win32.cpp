@@ -665,7 +665,7 @@ bool drainSyncOutput(EncoderState& enc) {
     }
 }
 
-bool submitSampleToMft(EncoderState& enc, IMFSample* sample, uint64_t nowMs) {
+bool submitSampleToMft(EncoderState& enc, IMFSample* sample) {
     int pendingBr = g_pendingBitrate.exchange(0);
     if (pendingBr > 0 && enc.codecApi) {
         applyRateControlCaps(enc.codecApi.Get(), pendingBr);
@@ -674,12 +674,13 @@ bool submitSampleToMft(EncoderState& enc, IMFSample* sample, uint64_t nowMs) {
         if (!enc.codecApi) {
             g_forceIdr.exchange(false);
         } else {
+            const uint64_t throttleNowMs = currentSteadyMs();
             const ForcedIdrDecision decision =
-                evaluatePendingForcedIdr(true, nowMs, enc.lastForcedIdrMs, enc.hasForcedIdr);
+                evaluatePendingForcedIdr(true, throttleNowMs, enc.lastForcedIdrMs, enc.hasForcedIdr);
             if (decision.trigger) {
                 g_forceIdr.exchange(false);
                 if (setCodecUint32(enc.codecApi.Get(), kCodecApiForceKeyFrame, 1u)) {
-                    enc.lastForcedIdrMs = nowMs;
+                    enc.lastForcedIdrMs = throttleNowMs;
                     enc.hasForcedIdr = true;
                 }
             }
@@ -1528,7 +1529,7 @@ int main(int argc, char** argv) {
                                 sample->AddBuffer(mbuf.Get());
                                 sample->SetSampleTime(static_cast<LONGLONG>(nowMs) * 10000LL);
                                 sample->SetSampleDuration(10'000'000LL / cfg.fps);
-                                return submitSampleToMft(enc, sample.Get(), nowMs);
+                                return submitSampleToMft(enc, sample.Get());
                             };
 
                             CursorShapeCache cursor;
