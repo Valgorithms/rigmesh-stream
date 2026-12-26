@@ -168,7 +168,7 @@ int main() {
                 over.bufferSizeBytes == high.bufferSizeBytes, "bitrate clamped to max");
     }
 
-    // 9. Live forced-IDR 500 ms throttle
+    // 9. Live forced-IDR 500 ms throttle (64-bit steady clock, no UINT32_MAX wrap)
     {
         require(shouldAllowForcedIdr(0, 0, false), "first forced IDR at t=0 allowed");
         require(shouldAllowForcedIdr(120, 0, false), "first forced IDR at t=120 allowed");
@@ -179,6 +179,69 @@ int main() {
         require(shouldAllowForcedIdr(1000, 500, true), "repeat forced IDR at 1000 ms allowed");
         require(shouldAllowForcedIdr(1500, 500, true), "repeat forced IDR well after window allowed");
         require(!shouldAllowForcedIdr(400, 500, true), "clock-behind forced IDR blocked");
+
+        // Across and past UINT32_MAX (~49.7 days uptime)
+        constexpr uint64_t kPreWrap = 0xFFFFFFFFULL;
+        constexpr uint64_t kWrap = 0x100000000ULL;
+        constexpr uint64_t kPreWrapPlus499 = 0x1000001F2ULL;
+        constexpr uint64_t kPreWrapPlus500 = 0x1000001F3ULL;
+        constexpr uint64_t kWrapPlus500 = 0x1000001F4ULL;
+        require(!shouldAllowForcedIdr(kWrap, kPreWrap, true), "1 ms across UINT32_MAX blocked");
+        require(!shouldAllowForcedIdr(kPreWrapPlus499, kPreWrap, true), "499 ms across UINT32_MAX blocked");
+        require(shouldAllowForcedIdr(kPreWrapPlus500, kPreWrap, true), "500 ms across UINT32_MAX allowed");
+        require(!shouldAllowForcedIdr(kWrapPlus500 - 1ULL, kWrap, true), "499 ms past UINT32_MAX blocked");
+        require(shouldAllowForcedIdr(kWrapPlus500, kWrap, true), "500 ms past UINT32_MAX allowed");
+
+        // Pending throttled IDR retention state machine
+        bool pending = false;
+        bool hasLast = false;
+        uint64_t lastMs = 0;
+
+        auto d = evaluatePendingForcedIdr(pending, 100, lastMs, hasLast);
+        require(!d.trigger && !d.keepPending, "idle state neither triggers nor stays pending");
+
+        // First request fires immediately and clears pending.
+        pending = true;
+        d = evaluatePendingForcedIdr(pending, kPreWrap, lastMs, hasLast);
+        require(d.trigger && !d.keepPending, "first pending IDR triggers immediately");
+        pending = d.keepPending;
+        lastMs = kPreWrap;
+        hasLast = true;
+        require(!pending, "pending cleared after first forced IDR");
+
+        // Repeat request during 500 ms window (crossing UINT32_MAX) stays pending.
+        pending = true;
+        d = evaluatePendingForcedIdr(pending, kWrap, lastMs, hasLast);
+        require(!d.trigger && d.keepPending, "throttled IDR at UINT32_MAX wrap retained pending");
+        pending = d.keepPending;
+        require(pending, "pending flag remains true while throttled");
+
+        d = evaluatePendingForcedIdr(pending, kPreWrapPlus499, lastMs, hasLast);
+        require(!d.trigger && d.keepPending, "throttled IDR at 499 ms retained pending");
+        pending = d.keepPending;
+        require(pending, "pending flag remains true at 499 ms");
+
+        // Once 500 ms elapses, retained pending request fires and clears.
+        d = evaluatePendingForcedIdr(pending, kPreWrapPlus500, lastMs, hasLast);
+        require(d.trigger && !d.keepPending, "retained IDR fires at 500 ms across wrap");
+        pending = d.keepPending;
+        lastMs = kPreWrapPlus500;
+        require(!pending, "pending cleared after retained IDR fires");
+
+        // Subsequent request past UINT32_MAX stays pending until 500 ms later.
+        pending = true;
+        d = evaluatePendingForcedIdr(pending, kWrapPlus500, lastMs, hasLast);
+        require(!d.trigger && d.keepPending, "request 1 ms after last IDR retained pending");
+        pending = d.keepPending;
+        d = evaluatePendingForcedIdr(pending, kPreWrapPlus500 + 500ULL, lastMs, hasLast);
+        require(d.trigger && !d.keepPending, "request fires 500 ms past UINT32_MAX");
+        pending = d.keepPending;
+        require(!pending, "pending cleared after second retained IDR fires");
+
+        // Clock-behind retains pending without triggering.
+        pending = true;
+        d = evaluatePendingForcedIdr(pending, kPreWrap, lastMs, hasLast);
+        require(!d.trigger && d.keepPending, "clock-behind request retained pending");
     }
 
     std::cout << "STREAM_HOST_UNIT_TESTS_OK\n";

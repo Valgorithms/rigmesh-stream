@@ -177,10 +177,17 @@ SOCKET g_sock = INVALID_SOCKET;
 CriticalSectionLock g_sendLock;
 std::chrono::steady_clock::time_point g_startTime;
 
-uint32_t currentPtsMs() {
+uint64_t currentSteadyMs() {
     auto now = std::chrono::steady_clock::now();
-    return static_cast<uint32_t>(
+    if (now <= g_startTime) {
+        return 0u;
+    }
+    return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(now - g_startTime).count());
+}
+
+uint32_t currentPtsMs() {
+    return static_cast<uint32_t>(currentSteadyMs());
 }
 
 bool sendAll(SOCKET s, const uint8_t* data, size_t len) {
@@ -658,18 +665,26 @@ bool drainSyncOutput(EncoderState& enc) {
     }
 }
 
-bool submitSampleToMft(EncoderState& enc, IMFSample* sample, bool forceIdr) {
+bool submitSampleToMft(EncoderState& enc, IMFSample* sample, uint64_t nowMs) {
     int pendingBr = g_pendingBitrate.exchange(0);
     if (pendingBr > 0 && enc.codecApi) {
         applyRateControlCaps(enc.codecApi.Get(), pendingBr);
     }
-    if (forceIdr && enc.codecApi) {
-        const uint64_t nowMs = static_cast<uint64_t>(currentPtsMs());
-        if (shouldAllowForcedIdr(nowMs, enc.lastForcedIdrMs, enc.hasForcedIdr)) {
-            if (setCodecUint32(enc.codecApi.Get(), kCodecApiForceKeyFrame, 1u)) {
-                enc.lastForcedIdrMs = nowMs;
-                enc.hasForcedIdr = true;
+    if (g_forceIdr.load()) {
+        if (!enc.codecApi) {
+            g_forceIdr.exchange(false);
+        } else {
+            const ForcedIdrDecision decision =
+                evaluatePendingForcedIdr(true, nowMs, enc.lastForcedIdrMs, enc.hasForcedIdr);
+            if (decision.trigger) {
+                g_forceIdr.exchange(false);
+                if (setCodecUint32(enc.codecApi.Get(), kCodecApiForceKeyFrame, 1u)) {
+                    enc.lastForcedIdrMs = nowMs;
+                    enc.hasForcedIdr = true;
+                }
             }
+            // When decision.keepPending is true, retain g_forceIdr so the request
+            // fires automatically once the throttle interval expires.
         }
     }
 
@@ -1471,7 +1486,7 @@ int main(int argc, char** argv) {
                                 device->CreateTexture2D(&stDesc, nullptr, nv12Staging.GetAddressOf());
                             }
 
-                            auto encodeNv12At = [&](int poolIdx, bool forceIdr, LONGLONG sampleTimeHns) -> bool {
+                            auto encodeNv12At = [&](int poolIdx, uint64_t nowMs) -> bool {
                                 ID3D11Texture2D* targetTex = nv12Pool[poolIdx].Get();
                                 ComPtr<IMFSample> sample;
                                 if (FAILED(MFCreateSample(sample.GetAddressOf()))) return true;
@@ -1511,9 +1526,9 @@ int main(int argc, char** argv) {
                                 }
                                 if (!mbuf) return true;
                                 sample->AddBuffer(mbuf.Get());
-                                sample->SetSampleTime(sampleTimeHns);
+                                sample->SetSampleTime(static_cast<LONGLONG>(nowMs) * 10000LL);
                                 sample->SetSampleDuration(10'000'000LL / cfg.fps);
-                                return submitSampleToMft(enc, sample.Get(), forceIdr);
+                                return submitSampleToMft(enc, sample.Get(), nowMs);
                             };
 
                             CursorShapeCache cursor;
@@ -1536,13 +1551,17 @@ int main(int argc, char** argv) {
                                     Sleep(20);
                                     continue;
                                 }
-                                bool idrNow = g_forceIdr.exchange(false);
                                 if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-                                    if (idrNow && haveFrame) {
-                                        const uint64_t nowMs = static_cast<uint64_t>(currentPtsMs());
-                                        if (shouldAllowForcedIdr(nowMs, enc.lastForcedIdrMs, enc.hasForcedIdr)) {
-                                            LONGLONG ts = static_cast<LONGLONG>(nowMs) * 10000LL;
-                                            if (!encodeNv12At(lastPoolIdx, true, ts)) break;
+                                    if (haveFrame && g_forceIdr.load()) {
+                                        if (!enc.codecApi) {
+                                            g_forceIdr.exchange(false);
+                                        } else {
+                                            const uint64_t nowMs = currentSteadyMs();
+                                            const ForcedIdrDecision decision =
+                                                evaluatePendingForcedIdr(true, nowMs, enc.lastForcedIdrMs, enc.hasForcedIdr);
+                                            if (decision.trigger) {
+                                                if (!encodeNv12At(lastPoolIdx, nowMs)) break;
+                                            }
                                         }
                                     }
                                     continue;
@@ -1619,8 +1638,7 @@ int main(int argc, char** argv) {
 
                                 dupl->ReleaseFrame();
                                 if (haveFrame) {
-                                    LONGLONG ts = static_cast<LONGLONG>(currentPtsMs()) * 10000LL;
-                                    if (!encodeNv12At(lastPoolIdx, idrNow, ts)) break;
+                                    if (!encodeNv12At(lastPoolIdx, currentSteadyMs())) break;
                                 }
                             }
                             enc.mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
