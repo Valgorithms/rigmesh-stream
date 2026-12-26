@@ -154,6 +154,8 @@ struct HostConfig {
 static const GUID kCodecApiLowLatencyMode = {0x9c27891a, 0xed7a, 0x4b5e, {0xa3, 0xe9, 0xb2, 0xbb, 0x3b, 0x21, 0x81, 0xd1}};
 static const GUID kCodecApiRateControlMode = {0x1c0608e9, 0x370c, 0x4710, {0x8a, 0x58, 0xcb, 0x61, 0x81, 0xc4, 0x24, 0x23}};
 static const GUID kCodecApiMeanBitRate = {0xf7222374, 0x2144, 0x4815, {0xb5, 0x50, 0xa3, 0x7f, 0x8e, 0x12, 0xee, 0x52}};
+static const GUID kCodecApiMaxBitRate = {0x9651eae4, 0x39b9, 0x4ebf, {0x85, 0xef, 0xd7, 0xf4, 0x44, 0xec, 0x74, 0x65}};
+static const GUID kCodecApiBufferSize = {0x0db96574, 0xb6a4, 0x4c8b, {0x81, 0x06, 0x37, 0x73, 0xde, 0x03, 0x10, 0xcd}};
 static const GUID kCodecApiMpvGopSize = {0x95f31b26, 0x95a4, 0x41aa, {0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}};
 static const GUID kCodecApiDefaultBPictureCount = {0x8d390aac, 0xdc5c, 0x4200, {0xb5, 0x7f, 0x81, 0x4d, 0x04, 0xba, 0xba, 0xb2}};
 static const GUID kCodecApiQualityVsSpeed = {0x98332df8, 0x03cd, 0x476b, {0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}};
@@ -387,6 +389,14 @@ bool setCodecBool(ICodecAPI* api, const GUID& key, BOOL value) {
     return SUCCEEDED(hr);
 }
 
+void applyRateControlCaps(ICodecAPI* api, int bitrateKbps) {
+    if (!api) return;
+    const RateControlCaps caps = computeRateControlCaps(bitrateKbps);
+    setCodecUint32(api, kCodecApiMeanBitRate, caps.meanBitrateBps);
+    setCodecUint32(api, kCodecApiMaxBitRate, caps.maxBitrateBps);
+    setCodecUint32(api, kCodecApiBufferSize, caps.bufferSizeBytes);
+}
+
 struct EncoderState {
     ComPtr<IMFTransform> mft;
     ComPtr<IMFMediaEventGenerator> events;
@@ -398,6 +408,8 @@ struct EncoderState {
     bool outputProvidesSamples = false;
     DWORD outputSampleSize = 0;
     int pendingInputRequests = 0;
+    bool hasForcedIdr = false;
+    uint64_t lastForcedIdrMs = 0;
     std::vector<uint8_t> cachedSps;
     std::vector<uint8_t> cachedPps;
 };
@@ -513,7 +525,7 @@ bool initH264Encoder(
             if (SUCCEEDED(candidate->QueryInterface(kIidCodecApi, reinterpret_cast<void**>(api.ReleaseAndGetAddressOf()))) && api) {
                 setCodecBool(api.Get(), kCodecApiLowLatencyMode, TRUE);
                 setCodecUint32(api.Get(), kCodecApiRateControlMode, kRateControlCBR);
-                setCodecUint32(api.Get(), kCodecApiMeanBitRate, static_cast<UINT32>(cfg.bitrateKbps) * 1000u);
+                applyRateControlCaps(api.Get(), cfg.bitrateKbps);
                 setCodecUint32(api.Get(), kCodecApiMpvGopSize, static_cast<UINT32>(cfg.gop));
                 setCodecUint32(api.Get(), kCodecApiDefaultBPictureCount, 0u);
                 setCodecUint32(api.Get(), kCodecApiQualityVsSpeed, 0u);
@@ -649,10 +661,16 @@ bool drainSyncOutput(EncoderState& enc) {
 bool submitSampleToMft(EncoderState& enc, IMFSample* sample, bool forceIdr) {
     int pendingBr = g_pendingBitrate.exchange(0);
     if (pendingBr > 0 && enc.codecApi) {
-        setCodecUint32(enc.codecApi.Get(), kCodecApiMeanBitRate, static_cast<UINT32>(pendingBr) * 1000u);
+        applyRateControlCaps(enc.codecApi.Get(), pendingBr);
     }
     if (forceIdr && enc.codecApi) {
-        setCodecUint32(enc.codecApi.Get(), kCodecApiForceKeyFrame, 1u);
+        const uint64_t nowMs = static_cast<uint64_t>(currentPtsMs());
+        if (shouldAllowForcedIdr(nowMs, enc.lastForcedIdrMs, enc.hasForcedIdr)) {
+            if (setCodecUint32(enc.codecApi.Get(), kCodecApiForceKeyFrame, 1u)) {
+                enc.lastForcedIdrMs = nowMs;
+                enc.hasForcedIdr = true;
+            }
+        }
     }
 
     if (!enc.isAsync) {
@@ -1521,8 +1539,11 @@ int main(int argc, char** argv) {
                                 bool idrNow = g_forceIdr.exchange(false);
                                 if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
                                     if (idrNow && haveFrame) {
-                                        LONGLONG ts = static_cast<LONGLONG>(currentPtsMs()) * 10000LL;
-                                        if (!encodeNv12At(lastPoolIdx, true, ts)) break;
+                                        const uint64_t nowMs = static_cast<uint64_t>(currentPtsMs());
+                                        if (shouldAllowForcedIdr(nowMs, enc.lastForcedIdrMs, enc.hasForcedIdr)) {
+                                            LONGLONG ts = static_cast<LONGLONG>(nowMs) * 10000LL;
+                                            if (!encodeNv12At(lastPoolIdx, true, ts)) break;
+                                        }
                                     }
                                     continue;
                                 }

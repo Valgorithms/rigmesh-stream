@@ -138,6 +138,49 @@ int main() {
     require(!isVirtualDisplayName("DP-1"), "DP-1 not virtual");
     require(!isVirtualDisplayName("HDMI-A-1"), "HDMI-A-1 not virtual");
 
+    // 8. Media Foundation H.264 VBV rate-control caps (mean, 1.25x max, ~250ms byte buffer >= 64 KiB)
+    {
+        auto low = computeRateControlCaps(500);
+        require(low.meanBitrateBps == 500000u, "500 kbps mean bps");
+        require(low.maxBitrateBps == 625000u, "500 kbps max bps");
+        require(low.bufferSizeBytes == 65536u, "500 kbps buffer floored at 64 KiB");
+
+        auto mid = computeRateControlCaps(8000);
+        require(mid.meanBitrateBps == 8000000u, "8 Mbps mean bps");
+        require(mid.maxBitrateBps == 10000000u, "8 Mbps max bps");
+        require(mid.bufferSizeBytes == 250000u, "8 Mbps ~250 ms buffer in bytes");
+
+        auto odd = computeRateControlCaps(2500);
+        require(odd.meanBitrateBps == 2500000u, "2.5 Mbps mean bps");
+        require(odd.maxBitrateBps == 3125000u, "2.5 Mbps max bps");
+        require(odd.bufferSizeBytes == 78124u && (odd.bufferSizeBytes & 1u) == 0u, "buffer is even-byte aligned");
+
+        auto high = computeRateControlCaps(50000);
+        require(high.meanBitrateBps == 50000000u, "50 Mbps mean bps");
+        require(high.maxBitrateBps == 62500000u, "50 Mbps max bps");
+        require(high.bufferSizeBytes == 1562500u, "50 Mbps ~250 ms buffer in bytes");
+
+        auto under = computeRateControlCaps(100);
+        require(under.meanBitrateBps == low.meanBitrateBps && under.maxBitrateBps == low.maxBitrateBps &&
+                under.bufferSizeBytes == low.bufferSizeBytes, "bitrate clamped to min");
+        auto over = computeRateControlCaps(999999);
+        require(over.meanBitrateBps == high.meanBitrateBps && over.maxBitrateBps == high.maxBitrateBps &&
+                over.bufferSizeBytes == high.bufferSizeBytes, "bitrate clamped to max");
+    }
+
+    // 9. Live forced-IDR 500 ms throttle
+    {
+        require(shouldAllowForcedIdr(0, 0, false), "first forced IDR at t=0 allowed");
+        require(shouldAllowForcedIdr(120, 0, false), "first forced IDR at t=120 allowed");
+        require(!shouldAllowForcedIdr(0, 0, true), "repeat forced IDR at t=0 blocked");
+        require(!shouldAllowForcedIdr(499, 0, true), "repeat forced IDR at 499 ms blocked");
+        require(shouldAllowForcedIdr(500, 0, true), "repeat forced IDR at 500 ms allowed");
+        require(!shouldAllowForcedIdr(999, 500, true), "repeat forced IDR inside second window blocked");
+        require(shouldAllowForcedIdr(1000, 500, true), "repeat forced IDR at 1000 ms allowed");
+        require(shouldAllowForcedIdr(1500, 500, true), "repeat forced IDR well after window allowed");
+        require(!shouldAllowForcedIdr(400, 500, true), "clock-behind forced IDR blocked");
+    }
+
     std::cout << "STREAM_HOST_UNIT_TESTS_OK\n";
     return 0;
 }
