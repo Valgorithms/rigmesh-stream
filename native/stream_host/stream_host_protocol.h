@@ -195,6 +195,33 @@ inline bool shouldAllowForcedIdr(
     return (nowMs - lastIdrMs) >= minIntervalMs;
 }
 
+struct ForcedIdrDecision {
+    bool trigger = false;
+    bool keepPending = false;
+};
+
+// Evaluates whether a pending forced live IDR request should fire now.
+// When pending is false, neither triggers nor keeps pending.
+// When pending is true and throttled, returns {trigger: false, keepPending: true}
+// so callers retain the request until minIntervalMs has elapsed.
+// When allowed, returns {trigger: true, keepPending: false} so callers consume
+// the pending flag and issue the keyframe.
+inline ForcedIdrDecision evaluatePendingForcedIdr(
+    bool pending,
+    uint64_t nowMs,
+    uint64_t lastIdrMs,
+    bool hasLastIdr,
+    uint64_t minIntervalMs = kDefaultMinIdrIntervalMs
+) {
+    if (!pending) {
+        return {false, false};
+    }
+    if (!shouldAllowForcedIdr(nowMs, lastIdrMs, hasLastIdr, minIntervalMs)) {
+        return {false, true};
+    }
+    return {true, false};
+}
+
 inline bool parseDisplayIndexArg(std::string_view sv, int& outIndex) {
     if (sv.empty()) {
         return false;
