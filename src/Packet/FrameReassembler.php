@@ -17,6 +17,8 @@ final class FrameReassembler
 
     private int $droppedVideoFrames = 0;
     private int $lastCompletedVideoFrameId = 0;
+    /** @var array<int, true> Video frame IDs already counted as dropped via early eviction */
+    private array $evictedVideoFrameIds = [];
     private bool $needsIdrRecovery = false;
 
     public function __construct(private readonly int $maxBufferedFrames = 8)
@@ -29,7 +31,7 @@ final class FrameReassembler
         $key = ($part['frame_id'] << 2) | ($part['track'] === MediaTrack::Video ? 1 : 2);
 
         if (!isset($this->buffers[$key])) {
-            if ($part['track'] === MediaTrack::Video && $this->lastCompletedVideoFrameId > 0 && $part['frame_id'] < $this->lastCompletedVideoFrameId) {
+            if ($part['track'] === MediaTrack::Video && $this->lastCompletedVideoFrameId > 0 && $part['frame_id'] <= $this->lastCompletedVideoFrameId) {
                 return null;
             }
             $this->buffers[$key] = [
@@ -59,14 +61,32 @@ final class FrameReassembler
         }
 
         if ($entry['track'] === MediaTrack::Video) {
+            unset($this->evictedVideoFrameIds[$entry['frame_id']]);
             if ($this->lastCompletedVideoFrameId > 0 && $entry['frame_id'] > $this->lastCompletedVideoFrameId + 1) {
-                // Any skipped older incomplete video frames indicate loss; signal IDR recovery.
+                // Any skipped older incomplete video frames indicate loss; signal IDR recovery without double-counting already-evicted frames.
                 $this->evictOlderVideoBuffers($entry['frame_id']);
-                $this->droppedVideoFrames += ($entry['frame_id'] - $this->lastCompletedVideoFrameId - 1);
+                $alreadyCounted = 0;
+                foreach ($this->evictedVideoFrameIds as $evictedId => $_) {
+                    if ($evictedId > $this->lastCompletedVideoFrameId && $evictedId < $entry['frame_id']) {
+                        $alreadyCounted++;
+                        unset($this->evictedVideoFrameIds[$evictedId]);
+                    } elseif ($evictedId <= $this->lastCompletedVideoFrameId) {
+                        unset($this->evictedVideoFrameIds[$evictedId]);
+                    }
+                }
+                $gapDrops = ($entry['frame_id'] - $this->lastCompletedVideoFrameId - 1) - $alreadyCounted;
+                if ($gapDrops > 0) {
+                    $this->droppedVideoFrames += $gapDrops;
+                }
                 $this->needsIdrRecovery = true;
             }
             if ($entry['frame_id'] > $this->lastCompletedVideoFrameId) {
                 $this->lastCompletedVideoFrameId = $entry['frame_id'];
+                foreach ($this->evictedVideoFrameIds as $evictedId => $_) {
+                    if ($evictedId <= $this->lastCompletedVideoFrameId) {
+                        unset($this->evictedVideoFrameIds[$evictedId]);
+                    }
+                }
             }
             if ($entry['is_keyframe']) {
                 $this->needsIdrRecovery = false;
@@ -111,19 +131,26 @@ final class FrameReassembler
             $old = $this->buffers[$oldestKey];
             unset($this->buffers[$oldestKey]);
             if ($old['track'] === MediaTrack::Video) {
-                $this->droppedVideoFrames++;
-                $this->needsIdrRecovery = true;
+                $this->recordEvictedVideoDrop($old['frame_id']);
             }
         }
         if ($newTrack === MediaTrack::Video) {
             foreach ($this->buffers as $bufKey => $buf) {
                 if ($buf['track'] === MediaTrack::Video && $buf['frame_id'] + 2 <= $newFrameId) {
                     unset($this->buffers[$bufKey]);
-                    $this->droppedVideoFrames++;
-                    $this->needsIdrRecovery = true;
+                    $this->recordEvictedVideoDrop($buf['frame_id']);
                 }
             }
         }
+    }
+
+    private function recordEvictedVideoDrop(int $frameId): void
+    {
+        if (!isset($this->evictedVideoFrameIds[$frameId])) {
+            $this->evictedVideoFrameIds[$frameId] = true;
+            $this->droppedVideoFrames++;
+        }
+        $this->needsIdrRecovery = true;
     }
 
     private function evictOlderVideoBuffers(int $currentFrameId): void
