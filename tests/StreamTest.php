@@ -83,6 +83,52 @@ final class StreamTest extends TestCase
         MediaPacketCodec::decode($tampered);
     }
 
+    public function testFrameReassemblerIgnoresDuplicateCompletedFrameAndDoesNotDoubleCountDrops(): void
+    {
+        $reassembler = new FrameReassembler(maxBufferedFrames: 4);
+
+        // Complete frame 1 (multi-fragment)
+        $f1Packets = MediaPacketCodec::fragment(new EncodedFrame(MediaTrack::Video, 1, 1000, true, 'h265', str_repeat('frame1-complete-', 3)), 16);
+        self::assertGreaterThan(1, count($f1Packets));
+        $done1 = null;
+        foreach ($f1Packets as $p) {
+            $res = $reassembler->ingest($p);
+            if ($res !== null) {
+                $done1 = $res;
+            }
+        }
+        self::assertInstanceOf(EncodedFrame::class, $done1);
+        self::assertSame(0, $reassembler->droppedVideoFrames());
+        self::assertFalse($reassembler->needsIdrRecovery());
+
+        // Late duplicate fragment of already-completed frame 1 must NOT create a zombie buffer
+        self::assertNull($reassembler->ingest($f1Packets[0]));
+
+        // Frames 2 and 3 complete cleanly without false drop or false IDR recovery from frame 1's duplicate
+        $f2 = MediaPacketCodec::fragment(new EncodedFrame(MediaTrack::Video, 2, 2000, false, 'h265', 'f2'), 1170);
+        $f3 = MediaPacketCodec::fragment(new EncodedFrame(MediaTrack::Video, 3, 3000, false, 'h265', 'f3'), 1170);
+        self::assertInstanceOf(EncodedFrame::class, $reassembler->ingest($f2[0]));
+        self::assertInstanceOf(EncodedFrame::class, $reassembler->ingest($f3[0]));
+        self::assertSame(0, $reassembler->droppedVideoFrames());
+        self::assertFalse($reassembler->needsIdrRecovery());
+
+        // Partial frame 4 followed by partial frame 6 evicts frame 4 once; completing frame 6 must NOT double-count frame 4!
+        $f4 = MediaPacketCodec::fragment(new EncodedFrame(MediaTrack::Video, 4, 4000, false, 'h265', str_repeat('partial-frame-4-', 3)), 16);
+        $f6 = MediaPacketCodec::fragment(new EncodedFrame(MediaTrack::Video, 6, 6000, false, 'h265', str_repeat('complete-frame6-', 3)), 16);
+        self::assertNull($reassembler->ingest($f4[0]));
+        $done6 = null;
+        foreach ($f6 as $p) {
+            $res = $reassembler->ingest($p);
+            if ($res !== null) {
+                $done6 = $res;
+            }
+        }
+        self::assertInstanceOf(EncodedFrame::class, $done6);
+        // Exactly 2 frames missed between 3 and 6 (frame 4 and frame 5), NOT 3!
+        self::assertSame(2, $reassembler->droppedVideoFrames());
+        self::assertTrue($reassembler->needsIdrRecovery());
+    }
+
     public function testAdaptiveBitrateControllerStepsDownRecoversAndRespectsCeiling(): void
     {
         $abr = new AdaptiveBitrateController();
